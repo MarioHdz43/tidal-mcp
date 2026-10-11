@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "tidal": {
+      "command": "C:\\Users\\mblad\\Documents\\Codigoes\\Python\\tidal\\venv\\Scripts\\python.exe",
+      "args": [
+        "C:\\Users\\mblad\\Documents\\Codigoes\\Python\\tidal\\server.py"
+      ]
+    }
+  }
+}

@@ -1,0 +1,16 @@
+# Entornos virtuales
+venv/
+.venv/
+
+# Tokens y archivos sensibles
+tidal_session.json
+.env
+
+# Cache de Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Binarios locales y logs
+cloudflared.exe
+*.log
