@@ -10,6 +10,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -222,6 +223,22 @@ def _format_date(val: Any) -> Optional[str]:
     if hasattr(val, "isoformat"):
         return val.isoformat()
     return str(val)
+
+
+def _clean_playlist_id(playlist_id: str) -> str:
+    """
+    Limpia y extrae únicamente el UUID de una playlist si llega como una URL completa de TIDAL
+    (ej: https://tidal.com/browse/playlist/UUID o https://tidal.com/playlist/UUID) o con query params.
+    """
+    if not playlist_id:
+        return ""
+    val = str(playlist_id).strip()
+    match = re.search(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", val)
+    if match:
+        return match.group(0)
+    if "/" in val:
+        return val.split("?")[0].rstrip("/").split("/")[-1]
+    return val
 
 
 # ==============================================================================
@@ -670,10 +687,12 @@ def get_my_mixes() -> List[Dict[str, Any]]:
 @mcp.tool()
 def get_my_playlists() -> List[Dict[str, Any]]:
     """
-    Lista las playlists de la cuenta del usuario en TIDAL (tanto las creadas como las guardadas en favoritos).
+    Lista las playlists de la cuenta del usuario en TIDAL consultando tanto las creadas
+    por el usuario (s.user.playlists()) como las guardadas en favoritos (s.user.favorites.playlists()),
+    unificándolas y eliminando duplicados por su ID.
 
     Retorna:
-        Lista de playlists con id, title, name, number_of_tracks y type ('created' o 'favorite').
+        Lista de playlists con id, title, num_tracks, type ('created' o 'favorite') y description.
     """
     playlists = []
     seen_ids = set()
@@ -687,13 +706,17 @@ def get_my_playlists() -> List[Dict[str, Any]]:
                 pid = str(p.id)
                 if pid not in seen_ids:
                     seen_ids.add(pid)
-                    title = getattr(p, "name", "Sin título")
+                    title = getattr(p, "name", "Sin título") or "Sin título"
+                    num_tracks = getattr(p, "num_tracks", 0) or 0
+                    desc = getattr(p, "description", "") or ""
                     playlists.append({
                         "id": pid,
                         "title": title,
                         "name": title,
-                        "number_of_tracks": getattr(p, "num_tracks", 0),
+                        "num_tracks": num_tracks,
+                        "number_of_tracks": num_tracks,
                         "type": "created",
+                        "description": desc,
                     })
         except Exception as e_user:
             logger.warning(f"Error al obtener playlists creadas: {e_user}")
@@ -705,13 +728,17 @@ def get_my_playlists() -> List[Dict[str, Any]]:
                 pid = str(p.id)
                 if pid not in seen_ids:
                     seen_ids.add(pid)
-                    title = getattr(p, "name", "Sin título")
+                    title = getattr(p, "name", "Sin título") or "Sin título"
+                    num_tracks = getattr(p, "num_tracks", 0) or 0
+                    desc = getattr(p, "description", "") or ""
                     playlists.append({
                         "id": pid,
                         "title": title,
                         "name": title,
-                        "number_of_tracks": getattr(p, "num_tracks", 0),
+                        "num_tracks": num_tracks,
+                        "number_of_tracks": num_tracks,
                         "type": "favorite",
+                        "description": desc,
                     })
         except Exception as e_fav:
             logger.warning(f"Error al obtener playlists favoritas: {e_fav}")
@@ -724,31 +751,88 @@ def get_my_playlists() -> List[Dict[str, Any]]:
 
 
 @mcp.tool()
-def get_playlist_tracks(playlist_id: str, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
+def search_playlists(query: str, limit: int = 10) -> List[Dict[str, Any]]:
     """
-    Inspecciona el contenido interno de una playlist de TIDAL por su ID.
+    Busca playlists en el catálogo público o editorial de TIDAL por texto en caso de que una
+    lista no esté en favoritos pero se quiera consultar.
 
     Parámetros:
-        playlist_id: ID alfanumérico/UUID de la playlist (ej: "f5617bb7-1c32-4051-8c93-3bb570d2be09").
-        limit: Cantidad de canciones a obtener (por defecto 100).
-        offset: Desplazamiento inicial para paginación (por defecto 0).
+        query: Término de búsqueda (ej. 'Rock Classics', 'Workout', etc.).
+        limit: Cantidad máxima de playlists a retornar (por defecto 10).
 
     Retorna:
-        Lista de canciones con id, title, artist, album y duration.
+        Lista de playlists encontradas con id, title, num_tracks, creator y description.
     """
     try:
         session = get_tidal_session()
-        pl = session.playlist(playlist_id)
+        search_res = session.search(query, models=[tidalapi.playlist.Playlist], limit=limit)
+        playlists = search_res.get("playlists", []) or []
+
+        results = []
+        for p in playlists:
+            creator_name = getattr(getattr(p, "creator", None), "name", None) or "TIDAL"
+            title = getattr(p, "name", "Sin título") or "Sin título"
+            num_tracks = getattr(p, "num_tracks", 0) or 0
+            desc = getattr(p, "description", "") or ""
+            results.append({
+                "id": str(p.id),
+                "title": title,
+                "name": title,
+                "num_tracks": num_tracks,
+                "number_of_tracks": num_tracks,
+                "creator": creator_name,
+                "description": desc,
+            })
+        _sync_session_tokens(session)
+        return results
+    except Exception as e:
+        logger.error(f"Error en search_playlists('{query}'): {e}", exc_info=True)
+        return []
+
+
+@mcp.tool()
+def get_playlist_tracks(playlist_id: str, limit: int = 150, offset: int = 0) -> List[Dict[str, Any]]:
+    """
+    Inspecciona el contenido interno de una playlist de TIDAL por su ID o URL completa.
+
+    Parámetros:
+        playlist_id: ID (UUID) o URL completa de TIDAL (ej: https://tidal.com/browse/playlist/UUID o https://tidal.com/playlist/UUID).
+        limit: Cantidad de canciones a obtener (por defecto 150).
+        offset: Desplazamiento inicial para paginación (por defecto 0).
+
+    Retorna:
+        Lista de canciones con id, title, artist, album, duration, year, release_date y audio_quality.
+    """
+    try:
+        clean_id = _clean_playlist_id(playlist_id)
+        session = get_tidal_session()
+        pl = session.playlist(clean_id)
         tracks = pl.tracks(limit=limit, offset=offset) or []
 
         results = []
         for t in tracks:
+            alb = getattr(t, "album", None)
+            year = getattr(alb, "year", None) if alb else None
+            release_date = _format_date(getattr(alb, "release_date", None)) if alb else None
+
+            # Fallback a fecha de la pista si el álbum no la tiene
+            if not year:
+                t_date = getattr(t, "tidal_release_date", None) or getattr(t, "stream_start_date", None)
+                if t_date and hasattr(t_date, "year"):
+                    year = t_date.year
+
+            if not release_date:
+                release_date = _format_date(getattr(t, "tidal_release_date", None) or getattr(t, "stream_start_date", None))
+
             results.append({
                 "id": int(t.id) if str(t.id).isdigit() else t.id,
                 "title": t.name or getattr(t, "title", "Sin título"),
                 "artist": t.artist.name if getattr(t, "artist", None) else "Artista Desconocido",
-                "album": t.album.name if getattr(t, "album", None) else "Álbum Desconocido",
+                "album": alb.name if alb else "Álbum Desconocido",
                 "duration": getattr(t, "duration", None),
+                "year": year,
+                "release_date": release_date,
+                "audio_quality": _extract_audio_quality(t),
             })
         _sync_session_tokens(session)
         return results
@@ -794,32 +878,33 @@ def add_tracks_to_playlist(playlist_id: str, track_ids: List[int]) -> Dict[str, 
     Agrega una lista de pistas a una playlist existente del usuario.
 
     Parámetros:
-        playlist_id: ID de la playlist destino.
+        playlist_id: ID o URL completa de la playlist destino.
         track_ids: Lista de IDs numéricos de canciones a agregar.
 
     Retorna:
         Diccionario con el resultado de la operación, cantidad de temas agregados y estado.
     """
     try:
+        clean_id = _clean_playlist_id(playlist_id)
         session = get_tidal_session()
         cleaned_ids = [str(tid).strip() for tid in track_ids if str(tid).strip()]
         if not cleaned_ids:
             return {
                 "status": "error",
-                "playlist_id": playlist_id,
+                "playlist_id": clean_id,
                 "message": "La lista de track_ids está vacía o no contiene IDs válidos.",
             }
 
-        target_playlist = session.playlist(playlist_id)
+        target_playlist = session.playlist(clean_id)
         added = target_playlist.add(cleaned_ids)
         _sync_session_tokens(session)
 
         added_count = len(added) if added else len(cleaned_ids)
-        playlist_name = getattr(target_playlist, "name", playlist_id)
+        playlist_name = getattr(target_playlist, "name", clean_id)
 
         return {
             "status": "success",
-            "playlist_id": str(playlist_id),
+            "playlist_id": str(clean_id),
             "playlist_name": str(playlist_name),
             "added_count": added_count,
             "added_tracks": added or cleaned_ids,
@@ -840,24 +925,25 @@ def remove_tracks_from_playlist(playlist_id: str, track_ids: List[int]) -> Dict[
     Elimina pistas de una playlist propia por ID utilizando pl.remove_by_id().
 
     Parámetros:
-        playlist_id: ID de la playlist.
+        playlist_id: ID o URL completa de la playlist.
         track_ids: Lista de IDs numéricos de canciones a remover.
 
     Retorna:
         Diccionario con status, removed_count, removed_tracks y failed_tracks.
     """
     try:
+        clean_id = _clean_playlist_id(playlist_id)
         session = get_tidal_session()
         cleaned_ids = [str(tid).strip() for tid in track_ids if str(tid).strip()]
         if not cleaned_ids:
             return {
                 "status": "error",
-                "playlist_id": playlist_id,
+                "playlist_id": clean_id,
                 "message": "La lista track_ids está vacía.",
             }
 
         # Instanciar como UserPlaylist para invocar remove_by_id
-        target_playlist = tidalapi.UserPlaylist(session, playlist_id)
+        target_playlist = tidalapi.UserPlaylist(session, clean_id)
         removed = []
         failed = []
 
@@ -869,18 +955,18 @@ def remove_tracks_from_playlist(playlist_id: str, track_ids: List[int]) -> Dict[
                 else:
                     failed.append(int(tid) if tid.isdigit() else tid)
             except Exception as e_track:
-                logger.warning(f"Error al remover pista {tid} de playlist {playlist_id}: {e_track}")
+                logger.warning(f"Error al remover pista {tid} de playlist {clean_id}: {e_track}")
                 failed.append(int(tid) if tid.isdigit() else tid)
 
         _sync_session_tokens(session)
         status = "success" if removed and not failed else ("partial" if removed else "error")
         return {
             "status": status,
-            "playlist_id": playlist_id,
+            "playlist_id": clean_id,
             "removed_count": len(removed),
             "removed_tracks": removed,
             "failed_tracks": failed,
-            "message": f"Se eliminaron {len(removed)} canciones de la playlist {playlist_id}.",
+            "message": f"Se eliminaron {len(removed)} canciones de la playlist {clean_id}.",
         }
     except Exception as e:
         logger.error(f"Error en remove_tracks_from_playlist('{playlist_id}'): {e}", exc_info=True)
@@ -897,20 +983,21 @@ def delete_playlist(playlist_id: str) -> Dict[str, Any]:
     Borra permanentemente una playlist creada por el usuario utilizando pl.delete().
 
     Parámetros:
-        playlist_id: ID de la playlist a eliminar.
+        playlist_id: ID o URL completa de la playlist a eliminar.
 
     Retorna:
         Diccionario con status y confirmación de eliminación.
     """
     try:
+        clean_id = _clean_playlist_id(playlist_id)
         session = get_tidal_session()
-        pl = tidalapi.UserPlaylist(session, playlist_id)
+        pl = tidalapi.UserPlaylist(session, clean_id)
         ok = pl.delete()
         _sync_session_tokens(session)
         return {
             "status": "success" if ok else "error",
-            "playlist_id": playlist_id,
-            "message": f"Playlist {playlist_id} eliminada exitosamente de TIDAL." if ok else f"No se pudo eliminar la playlist {playlist_id}.",
+            "playlist_id": clean_id,
+            "message": f"Playlist {clean_id} eliminada exitosamente de TIDAL." if ok else f"No se pudo eliminar la playlist {clean_id}.",
         }
     except Exception as e:
         logger.error(f"Error en delete_playlist('{playlist_id}'): {e}", exc_info=True)
@@ -927,7 +1014,7 @@ def edit_playlist_info(playlist_id: str, title: Optional[str] = None, descriptio
     Edita el título y/o la descripción de una playlist creada por el usuario.
 
     Parámetros:
-        playlist_id: ID de la playlist.
+        playlist_id: ID o URL completa de la playlist.
         title: Nuevo título (opcional).
         description: Nueva descripción (opcional).
 
@@ -935,16 +1022,17 @@ def edit_playlist_info(playlist_id: str, title: Optional[str] = None, descriptio
         Diccionario con status, título y descripción actualizados.
     """
     try:
+        clean_id = _clean_playlist_id(playlist_id)
         session = get_tidal_session()
-        pl = tidalapi.UserPlaylist(session, playlist_id)
+        pl = tidalapi.UserPlaylist(session, clean_id)
         ok = pl.edit(title=title, description=description)
         _sync_session_tokens(session)
         return {
             "status": "success" if ok else "error",
-            "playlist_id": playlist_id,
+            "playlist_id": clean_id,
             "title": title or getattr(pl, "name", ""),
             "description": description or getattr(pl, "description", ""),
-            "message": f"Playlist {playlist_id} actualizada exitosamente." if ok else f"No se pudo editar la playlist {playlist_id}.",
+            "message": f"Playlist {clean_id} actualizada exitosamente." if ok else f"No se pudo editar la playlist {clean_id}.",
         }
     except Exception as e:
         logger.error(f"Error en edit_playlist_info('{playlist_id}'): {e}", exc_info=True)
