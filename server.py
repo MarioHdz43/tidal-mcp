@@ -178,6 +178,10 @@ def get_tidal_session() -> tidalapi.Session:
     return session
 
 
+# Alias para compatibilidad de nomenclatura interna
+get_session = get_tidal_session
+
+
 # ==============================================================================
 # FUNCIONES AUXILIARES DE FORMATEO Y EXTRACCIÓN
 # ==============================================================================
@@ -697,55 +701,69 @@ def get_my_playlists() -> List[Dict[str, Any]]:
     playlists = []
     seen_ids = set()
     try:
-        session = get_tidal_session()
+        s = get_session()
 
         # 1. Playlists creadas por el usuario
         try:
-            user_playlists = session.user.playlists() or []
-            for p in user_playlists:
-                pid = str(p.id)
-                if pid not in seen_ids:
-                    seen_ids.add(pid)
-                    title = getattr(p, "name", "Sin título") or "Sin título"
-                    num_tracks = getattr(p, "num_tracks", 0) or 0
-                    desc = getattr(p, "description", "") or ""
-                    playlists.append({
-                        "id": pid,
-                        "title": title,
-                        "name": title,
-                        "num_tracks": num_tracks,
-                        "number_of_tracks": num_tracks,
-                        "type": "created",
-                        "description": desc,
-                    })
+            created_pls = s.user.playlists() or []
         except Exception as e_user:
             logger.warning(f"Error al obtener playlists creadas: {e_user}")
+            created_pls = []
+
+        for pl in created_pls:
+            try:
+                pid = str(getattr(pl, "id", "") or "").strip()
+                if not pid or pid in seen_ids:
+                    continue
+                seen_ids.add(pid)
+                title = getattr(pl, "name", getattr(pl, "title", "Sin título")) or "Sin título"
+                num_tracks = getattr(pl, "num_tracks", getattr(pl, "number_of_tracks", 0)) or 0
+                desc = getattr(pl, "description", "") or ""
+                playlists.append({
+                    "id": pid,
+                    "title": str(title),
+                    "name": str(title),
+                    "num_tracks": int(num_tracks) if str(num_tracks).isdigit() else 0,
+                    "number_of_tracks": int(num_tracks) if str(num_tracks).isdigit() else 0,
+                    "type": "created",
+                    "description": str(desc),
+                })
+            except Exception as e_pl:
+                logger.warning(f"Error al procesar playlist creada individual: {e_pl}")
+                continue
 
         # 2. Playlists marcadas como favoritas
         try:
-            fav_playlists = session.user.favorites.playlists() or []
-            for p in fav_playlists:
-                pid = str(p.id)
-                if pid not in seen_ids:
-                    seen_ids.add(pid)
-                    title = getattr(p, "name", "Sin título") or "Sin título"
-                    num_tracks = getattr(p, "num_tracks", 0) or 0
-                    desc = getattr(p, "description", "") or ""
-                    playlists.append({
-                        "id": pid,
-                        "title": title,
-                        "name": title,
-                        "num_tracks": num_tracks,
-                        "number_of_tracks": num_tracks,
-                        "type": "favorite",
-                        "description": desc,
-                    })
+            fav_pls = s.user.favorites.playlists() or []
         except Exception as e_fav:
             logger.warning(f"Error al obtener playlists favoritas: {e_fav}")
+            fav_pls = []
 
-        _sync_session_tokens(session)
+        for pl in fav_pls:
+            try:
+                pid = str(getattr(pl, "id", "") or "").strip()
+                if not pid or pid in seen_ids:
+                    continue
+                seen_ids.add(pid)
+                title = getattr(pl, "name", getattr(pl, "title", "Sin título")) or "Sin título"
+                num_tracks = getattr(pl, "num_tracks", getattr(pl, "number_of_tracks", 0)) or 0
+                desc = getattr(pl, "description", "") or ""
+                playlists.append({
+                    "id": pid,
+                    "title": str(title),
+                    "name": str(title),
+                    "num_tracks": int(num_tracks) if str(num_tracks).isdigit() else 0,
+                    "number_of_tracks": int(num_tracks) if str(num_tracks).isdigit() else 0,
+                    "type": "favorite",
+                    "description": str(desc),
+                })
+            except Exception as e_pl:
+                logger.warning(f"Error al procesar playlist favorita individual: {e_pl}")
+                continue
+
+        _sync_session_tokens(s)
     except Exception as e:
-        logger.error(f"Error en get_my_playlists(): {e}", exc_info=True)
+        logger.error(f"Error general en get_my_playlists(): {e}", exc_info=True)
 
     return playlists
 
@@ -764,7 +782,7 @@ def search_playlists(query: str, limit: int = 10) -> List[Dict[str, Any]]:
         Lista de playlists encontradas con id, title, num_tracks, creator y description.
     """
     try:
-        session = get_tidal_session()
+        session = get_session()
         search_res = session.search(query, models=[tidalapi.playlist.Playlist], limit=limit)
         playlists = search_res.get("playlists", []) or []
 
@@ -803,42 +821,73 @@ def get_playlist_tracks(playlist_id: str, limit: int = 150, offset: int = 0) -> 
     Retorna:
         Lista de canciones con id, title, artist, album, duration, year, release_date y audio_quality.
     """
+    result = []
     try:
         clean_id = _clean_playlist_id(playlist_id)
-        session = get_tidal_session()
-        pl = session.playlist(clean_id)
+        s = get_session()
+        pl = s.playlist(clean_id)
         tracks = pl.tracks(limit=limit, offset=offset) or []
 
-        results = []
         for t in tracks:
-            alb = getattr(t, "album", None)
-            year = getattr(alb, "year", None) if alb else None
-            release_date = _format_date(getattr(alb, "release_date", None)) if alb else None
+            try:
+                tid = getattr(t, "id", None)
+                title = getattr(t, "name", getattr(t, "title", "Sin título")) or "Sin título"
 
-            # Fallback a fecha de la pista si el álbum no la tiene
-            if not year:
-                t_date = getattr(t, "tidal_release_date", None) or getattr(t, "stream_start_date", None)
-                if t_date and hasattr(t_date, "year"):
-                    year = t_date.year
+                # Artista seguro
+                art_obj = getattr(t, "artist", None)
+                artist_name = getattr(art_obj, "name", "Artista Desconocido") if art_obj else "Artista Desconocido"
 
-            if not release_date:
-                release_date = _format_date(getattr(t, "tidal_release_date", None) or getattr(t, "stream_start_date", None))
+                # Álbum seguro
+                alb_obj = getattr(t, "album", None)
+                album_name = getattr(alb_obj, "name", "Álbum Desconocido") if alb_obj else "Álbum Desconocido"
 
-            results.append({
-                "id": int(t.id) if str(t.id).isdigit() else t.id,
-                "title": t.name or getattr(t, "title", "Sin título"),
-                "artist": t.artist.name if getattr(t, "artist", None) else "Artista Desconocido",
-                "album": alb.name if alb else "Álbum Desconocido",
-                "duration": getattr(t, "duration", None),
-                "year": year,
-                "release_date": release_date,
-                "audio_quality": _extract_audio_quality(t),
-            })
-        _sync_session_tokens(session)
-        return results
+                # Duración segura
+                duration = getattr(t, "duration", None)
+
+                # Año y fecha de lanzamiento
+                year = None
+                release_date_str = None
+
+                # 1. Si t.album tiene year, úsalo
+                if alb_obj:
+                    alb_year = getattr(alb_obj, "year", None)
+                    if alb_year:
+                        year = alb_year
+                    alb_rel = getattr(alb_obj, "release_date", None)
+                    if alb_rel:
+                        release_date_str = _format_date(alb_rel)
+
+                # 2. Si t.release_date existe, extrae .year si es datetime o los primeros 4 dígitos si es string
+                t_rel = getattr(t, "release_date", None) or getattr(t, "tidal_release_date", None) or getattr(t, "stream_start_date", None)
+                if t_rel:
+                    if hasattr(t_rel, "year"):
+                        if not year:
+                            year = t_rel.year
+                    elif isinstance(t_rel, str) and len(t_rel) >= 4 and t_rel[:4].isdigit():
+                        if not year:
+                            year = int(t_rel[:4])
+                    if not release_date_str:
+                        release_date_str = _format_date(t_rel)
+
+                result.append({
+                    "id": int(tid) if str(tid).isdigit() else (str(tid) if tid is not None else None),
+                    "title": str(title),
+                    "artist": str(artist_name),
+                    "album": str(album_name),
+                    "duration": duration,
+                    "year": year,
+                    "release_date": release_date_str,
+                    "audio_quality": _extract_audio_quality(t),
+                })
+            except Exception as e_trk:
+                logger.warning(f"Error procesando track de playlist {clean_id}: {e_trk}")
+                continue
+
+        _sync_session_tokens(s)
     except Exception as e:
-        logger.error(f"Error en get_playlist_tracks('{playlist_id}'): {e}", exc_info=True)
-        return []
+        logger.error(f"Error general en get_playlist_tracks('{playlist_id}'): {e}", exc_info=True)
+
+    return result
 
 
 @mcp.tool()
