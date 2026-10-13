@@ -1,19 +1,26 @@
 """
 Servidor MCP para TIDAL (FastMCP).
 
-Proporciona herramientas de búsqueda de música, gestión de playlists,
-consulta de favoritos y metadatos avanzados (incluyendo créditos e ISRC)
-utilizando la sesión persistente de TIDAL.
+Suite completa de herramientas de gestión, exploración y biblioteca musical
+para TIDAL utilizando la sesión persistente del usuario y transportes FastMCP.
 """
 
+import argparse
 import datetime
 import json
 import logging
+import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import tidalapi
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.applications import Starlette
+from starlette.middleware.cors import CORSMiddleware
+from starlette.responses import JSONResponse
+from starlette.routing import Mount, Route
+from starlette.types import Receive, Scope, Send
 
 # Redirigir logs exclusivamente a stderr para no interferir con el protocolo JSON-RPC en stdout
 logging.basicConfig(
@@ -44,10 +51,14 @@ _session_instance: Optional[tidalapi.Session] = None
 _cached_access_token: Optional[str] = None
 
 
+# ==============================================================================
+# LÓGICA DE AUTENTICACIÓN Y GESTIÓN DE SESIÓN
+# ==============================================================================
+
 def _load_session_data() -> dict:
     """
     Carga los datos de sesión de TIDAL con enfoque híbrido para la nube:
-    1. Si existe la variable de entorno TIDAL_SESSION_DATA, la decodifica desde memoria.
+    1. Si existe la variable de entorno TIDAL_SESSION_DATA, la decodifica desde memoria RAM.
     2. Si no existe, recurre al archivo local tidal_session.json como fallback.
     """
     env_session = os.environ.get("TIDAL_SESSION_DATA", "").strip()
@@ -76,7 +87,6 @@ def _save_session_file(session_data: dict) -> None:
             json.dump(session_data, f, indent=4, ensure_ascii=False)
         logger.info("Archivo tidal_session.json actualizado correctamente en disco.")
     except Exception as e:
-        # En contenedores sin volumen persistente solo se emite una advertencia
         logger.warning(f"No se pudo escribir actualización de sesión en disco (esperado en contenedor efímero): {e}")
 
 
@@ -167,8 +177,24 @@ def get_tidal_session() -> tidalapi.Session:
     return session
 
 
+# ==============================================================================
+# FUNCIONES AUXILIARES DE FORMATEO Y EXTRACCIÓN
+# ==============================================================================
+
+def _extract_audio_quality(track: Any) -> str:
+    """Determina la calidad de audio simplificada de una pista."""
+    if getattr(track, "is_hi_res_lossless", False):
+        return "HI_RES_LOSSLESS"
+    if getattr(track, "is_lossless", False):
+        return "LOSSLESS"
+    if getattr(track, "is_dolby_atmos", False):
+        return "DOLBY_ATMOS"
+    quality = getattr(track, "audio_quality", None)
+    return str(quality) if quality else "STANDARD"
+
+
 def _extract_track_formats(track: tidalapi.media.Track) -> List[str]:
-    """Determina los formatos de audio disponibles para una canción."""
+    """Determina los formatos de audio detallados disponibles para una canción."""
     formats = []
     tags = getattr(track, "media_metadata_tags", []) or []
     audio_modes = getattr(track, "audio_modes", []) or []
@@ -189,8 +215,17 @@ def _extract_track_formats(track: tidalapi.media.Track) -> List[str]:
     return list(dict.fromkeys(formats))
 
 
+def _format_date(val: Any) -> Optional[str]:
+    """Formatea fechas o datetimes a cadena ISO de forma segura."""
+    if val is None:
+        return None
+    if hasattr(val, "isoformat"):
+        return val.isoformat()
+    return str(val)
+
+
 # ==============================================================================
-# HERRAMIENTAS MCP (@mcp.tool)
+# HERRAMIENTAS MCP: [BÚSQUEDA Y METADATOS]
 # ==============================================================================
 
 @mcp.tool()
@@ -199,34 +234,33 @@ def search_tracks(query: str, limit: int = 10) -> List[Dict[str, Any]]:
     Busca canciones en el catálogo de TIDAL.
 
     Parámetros:
-        query: Término de búsqueda (título de canción, artista o palabras clave).
-        limit: Cantidad máxima de resultados a retornar (por defecto 10).
+        query: Término de búsqueda (título, artista o palabras clave).
+        limit: Cantidad máxima de pistas a devolver (por defecto 10).
 
     Retorna:
-        Lista de diccionarios con:
-        - id: Identificador único de la canción.
-        - title: Título del tema.
-        - artist: Nombre del artista principal.
-        - album: Nombre del álbum al que pertenece.
-        - duration_seconds: Duración de la pista en segundos.
-        - available_formats: Formatos de audio disponibles (Hi-Res, FLAC, Dolby Atmos, etc.).
+        Lista de canciones con id, title, artist, album, duration, audio_quality y formatos disponibles.
     """
-    session = get_tidal_session()
-    search_res = session.search(query, models=[tidalapi.media.Track], limit=limit)
-    tracks = search_res.get("tracks", [])
+    try:
+        session = get_tidal_session()
+        search_res = session.search(query, models=[tidalapi.media.Track], limit=limit)
+        tracks = search_res.get("tracks", []) or []
 
-    results = []
-    for t in tracks:
-        results.append({
-            "id": str(t.id),
-            "title": t.name or getattr(t, "title", "Sin título"),
-            "artist": t.artist.name if getattr(t, "artist", None) else "Artista Desconocido",
-            "album": t.album.name if getattr(t, "album", None) else "Álbum Desconocido",
-            "duration_seconds": getattr(t, "duration", None),
-            "available_formats": _extract_track_formats(t),
-        })
-    _sync_session_tokens(session)
-    return results
+        results = []
+        for t in tracks:
+            results.append({
+                "id": int(t.id) if str(t.id).isdigit() else t.id,
+                "title": t.name or getattr(t, "title", "Sin título"),
+                "artist": t.artist.name if getattr(t, "artist", None) else "Artista Desconocido",
+                "album": t.album.name if getattr(t, "album", None) else "Álbum Desconocido",
+                "duration": getattr(t, "duration", None),
+                "audio_quality": _extract_audio_quality(t),
+                "available_formats": _extract_track_formats(t),
+            })
+        _sync_session_tokens(session)
+        return results
+    except Exception as e:
+        logger.error(f"Error en search_tracks('{query}'): {e}", exc_info=True)
+        return []
 
 
 @mcp.tool()
@@ -239,278 +273,968 @@ def search_albums(query: str, limit: int = 5) -> List[Dict[str, Any]]:
         limit: Cantidad máxima de resultados a retornar (por defecto 5).
 
     Retorna:
-        Lista de diccionarios con:
-        - id: Identificador único del álbum.
-        - title: Nombre del álbum.
-        - artist: Nombre del artista.
-        - year: Año de lanzamiento.
-        - number_of_tracks: Cantidad de pistas incluidas (si está disponible).
+        Lista de álbumes con id, title, artist, release_date y num_tracks.
     """
-    session = get_tidal_session()
-    search_res = session.search(query, models=[tidalapi.album.Album], limit=limit)
-    albums = search_res.get("albums", [])
+    try:
+        session = get_tidal_session()
+        search_res = session.search(query, models=[tidalapi.album.Album], limit=limit)
+        albums = search_res.get("albums", []) or []
 
-    results = []
-    for alb in albums:
-        results.append({
-            "id": str(alb.id),
-            "title": alb.name or "Sin título",
-            "artist": alb.artist.name if getattr(alb, "artist", None) else "Artista Desconocido",
-            "year": getattr(alb, "year", None),
-            "number_of_tracks": getattr(alb, "num_tracks", None),
-        })
-    _sync_session_tokens(session)
-    return results
+        results = []
+        for alb in albums:
+            results.append({
+                "id": int(alb.id) if str(alb.id).isdigit() else alb.id,
+                "title": alb.name or "Sin título",
+                "artist": alb.artist.name if getattr(alb, "artist", None) else "Artista Desconocido",
+                "release_date": _format_date(getattr(alb, "release_date", None)),
+                "num_tracks": getattr(alb, "num_tracks", None),
+            })
+        _sync_session_tokens(session)
+        return results
+    except Exception as e:
+        logger.error(f"Error en search_albums('{query}'): {e}", exc_info=True)
+        return []
 
+
+@mcp.tool()
+def search_artists(query: str, limit: int = 5) -> List[Dict[str, Any]]:
+    """
+    Busca artistas en el catálogo de TIDAL.
+
+    Parámetros:
+        query: Nombre del artista o banda.
+        limit: Cantidad máxima de artistas a devolver (por defecto 5).
+
+    Retorna:
+        Lista de artistas con id y name.
+    """
+    try:
+        session = get_tidal_session()
+        search_res = session.search(query, models=[tidalapi.artist.Artist], limit=limit)
+        artists = search_res.get("artists", []) or []
+
+        results = []
+        for art in artists:
+            results.append({
+                "id": int(art.id) if str(art.id).isdigit() else art.id,
+                "name": getattr(art, "name", "Desconocido"),
+            })
+        _sync_session_tokens(session)
+        return results
+    except Exception as e:
+        logger.error(f"Error en search_artists('{query}'): {e}", exc_info=True)
+        return []
+
+
+@mcp.tool()
+def get_track_details(track_id: int) -> Dict[str, Any]:
+    """
+    Obtiene metadatos profundos de una pista en TIDAL, incluyendo artista, álbum,
+    calidad de audio, ISRC, modos de audio y créditos completos (productores, ingenieros, compositores).
+
+    Parámetros:
+        track_id: ID numérico de la canción en TIDAL.
+
+    Retorna:
+        Diccionario detallado con todos los metadatos y créditos registrados.
+    """
+    try:
+        session = get_tidal_session()
+        tid_str = str(track_id)
+        track = session.track(tid_str)
+
+        # Consultar créditos detallados desde la API interna
+        credits_endpoint = f"tracks/{tid_str}/credits"
+        credits_data = []
+        try:
+            credits_resp = session.request.request("GET", credits_endpoint)
+            if credits_resp.ok:
+                credits_data = credits_resp.json()
+        except Exception as e:
+            logger.warning(f"No fue posible consultar créditos para track {track_id}: {e}")
+
+        producers = []
+        engineers = []
+        writers = []
+        all_credits = []
+
+        for item in credits_data:
+            role = item.get("type", "Colaborador")
+            contributors = [c.get("name") for c in item.get("contributors", []) if c.get("name")]
+            all_credits.append({
+                "role": role,
+                "contributors": contributors,
+            })
+            role_lower = role.lower()
+            if "producer" in role_lower:
+                producers.extend(contributors)
+            elif any(k in role_lower for k in ["engineer", "mastering", "mix", "sound", "recording"]):
+                engineers.extend(contributors)
+            elif any(k in role_lower for k in ["writer", "composer", "lyricist", "author"]):
+                writers.extend(contributors)
+
+        # Determinar calidad máxima descriptiva
+        if getattr(track, "is_hi_res_lossless", False):
+            max_quality = "Hi-Res Lossless (hasta 24-bit/192kHz)"
+        elif getattr(track, "is_lossless", False):
+            max_quality = "FLAC / Lossless (16-bit/44.1kHz)"
+        elif getattr(track, "is_dolby_atmos", False):
+            max_quality = "Dolby Atmos Spatial Audio"
+        else:
+            max_quality = getattr(track, "audio_quality", "STANDARD")
+
+        result = {
+            "id": int(track.id) if str(track.id).isdigit() else track.id,
+            "title": track.name or getattr(track, "title", "Sin título"),
+            "artist": track.artist.name if getattr(track, "artist", None) else "Artista Desconocido",
+            "album": track.album.name if getattr(track, "album", None) else "Álbum Desconocido",
+            "duration": getattr(track, "duration", None),
+            "audio_quality": _extract_audio_quality(track),
+            "isrc": getattr(track, "isrc", None),
+            "max_quality": max_quality,
+            "audio_modes": getattr(track, "audio_modes", []),
+            "available_formats": _extract_track_formats(track),
+            "producers": list(dict.fromkeys(producers)),
+            "engineers": list(dict.fromkeys(engineers)),
+            "writers_and_composers": list(dict.fromkeys(writers)),
+            "all_credits": all_credits,
+        }
+        _sync_session_tokens(session)
+        return result
+    except Exception as e:
+        logger.error(f"Error en get_track_details({track_id}): {e}", exc_info=True)
+        return {
+            "error": str(e),
+            "track_id": track_id,
+            "message": f"No se pudieron obtener los detalles de la pista {track_id}.",
+        }
+
+
+@mcp.tool()
+def get_album_tracks(album_id: int) -> List[Dict[str, Any]]:
+    """
+    Obtiene la lista de pistas incluidas en un álbum con su número de pista (track_num).
+
+    Parámetros:
+        album_id: ID numérico del álbum en TIDAL.
+
+    Retorna:
+        Lista de pistas con id, track_num, volume_num, title, artist, duration y audio_quality.
+    """
+    try:
+        session = get_tidal_session()
+        alb = session.album(str(album_id))
+        tracks = alb.tracks() or []
+
+        results = []
+        for t in tracks:
+            results.append({
+                "id": int(t.id) if str(t.id).isdigit() else t.id,
+                "track_num": getattr(t, "track_num", None),
+                "volume_num": getattr(t, "volume_num", 1),
+                "title": t.name or getattr(t, "title", "Sin título"),
+                "artist": t.artist.name if getattr(t, "artist", None) else getattr(alb.artist, "name", "Desconocido"),
+                "duration": getattr(t, "duration", None),
+                "audio_quality": _extract_audio_quality(t),
+            })
+        _sync_session_tokens(session)
+        return results
+    except Exception as e:
+        logger.error(f"Error en get_album_tracks({album_id}): {e}", exc_info=True)
+        return []
+
+
+@mcp.tool()
+def get_artist_details(artist_id: int) -> Dict[str, Any]:
+    """
+    Obtiene información completa de un artista, incluyendo biografía, canciones más populares
+    (top_tracks) y artistas similares recomendados por TIDAL.
+
+    Parámetros:
+        artist_id: ID numérico del artista en TIDAL.
+
+    Retorna:
+        Diccionario con id, name, bio, top_tracks y similar_artists.
+    """
+    try:
+        session = get_tidal_session()
+        art = session.artist(str(artist_id))
+
+        # Biografía
+        bio = None
+        try:
+            bio = art.get_bio()
+        except Exception:
+            bio = getattr(art, "bio", None)
+
+        # Canciones más populares del artista
+        top_tracks = []
+        try:
+            for t in art.get_top_tracks(limit=10) or []:
+                top_tracks.append({
+                    "id": int(t.id) if str(t.id).isdigit() else t.id,
+                    "title": t.name or getattr(t, "title", "Sin título"),
+                    "duration": getattr(t, "duration", None),
+                    "audio_quality": _extract_audio_quality(t),
+                })
+        except Exception as e_top:
+            logger.warning(f"Error al obtener top tracks para artista {artist_id}: {e_top}")
+
+        # Artistas similares recomendados
+        similar_artists = []
+        try:
+            for sim in art.get_similar() or []:
+                similar_artists.append({
+                    "id": int(sim.id) if str(sim.id).isdigit() else sim.id,
+                    "name": getattr(sim, "name", "Desconocido"),
+                })
+        except Exception as e_sim:
+            logger.warning(f"Error al obtener artistas similares para artista {artist_id}: {e_sim}")
+
+        result = {
+            "id": int(art.id) if str(art.id).isdigit() else art.id,
+            "name": getattr(art, "name", "Desconocido"),
+            "bio": bio,
+            "top_tracks": top_tracks,
+            "similar_artists": similar_artists,
+        }
+        _sync_session_tokens(session)
+        return result
+    except Exception as e:
+        logger.error(f"Error en get_artist_details({artist_id}): {e}", exc_info=True)
+        return {
+            "error": str(e),
+            "artist_id": artist_id,
+            "message": f"No se pudieron obtener los detalles del artista {artist_id}.",
+        }
+
+
+@mcp.tool()
+def get_artist_albums(artist_id: int, limit: int = 10) -> List[Dict[str, Any]]:
+    """
+    Consulta la discografía de un artista (álbumes, EPs y lanzamientos).
+
+    Parámetros:
+        artist_id: ID numérico del artista en TIDAL.
+        limit: Cantidad máxima de álbumes a retornar (por defecto 10).
+
+    Retorna:
+        Lista de álbumes con id, title, artist, release_date, year, num_tracks y type.
+    """
+    try:
+        session = get_tidal_session()
+        art = session.artist(str(artist_id))
+        albums = art.get_albums(limit=limit) or []
+
+        results = []
+        for alb in albums:
+            results.append({
+                "id": int(alb.id) if str(alb.id).isdigit() else alb.id,
+                "title": getattr(alb, "name", "Sin título"),
+                "artist": getattr(getattr(alb, "artist", None), "name", getattr(art, "name", "Desconocido")),
+                "release_date": _format_date(getattr(alb, "release_date", None)),
+                "year": getattr(alb, "year", None),
+                "num_tracks": getattr(alb, "num_tracks", None),
+                "type": getattr(alb, "type", "ALBUM"),
+            })
+        _sync_session_tokens(session)
+        return results
+    except Exception as e:
+        logger.error(f"Error en get_artist_albums({artist_id}): {e}", exc_info=True)
+        return []
+
+
+# ==============================================================================
+# HERRAMIENTAS MCP: [DESCUBRIMIENTO Y RECOMENDACIÓN]
+# ==============================================================================
+
+@mcp.tool()
+def get_similar_tracks(track_id: int, limit: int = 15) -> List[Dict[str, Any]]:
+    """
+    Genera una lista de recomendaciones algorítmicas nativas de TIDAL (radio del tema)
+    a partir de una canción base.
+
+    Parámetros:
+        track_id: ID numérico de la canción de referencia.
+        limit: Cantidad de recomendaciones a devolver (por defecto 15).
+
+    Retorna:
+        Lista de pistas similares con id, title, artist, album, duration y audio_quality.
+    """
+    try:
+        session = get_tidal_session()
+        track = session.track(str(track_id))
+        radio_tracks = track.get_track_radio(limit=limit) or []
+
+        results = []
+        for t in radio_tracks:
+            results.append({
+                "id": int(t.id) if str(t.id).isdigit() else t.id,
+                "title": t.name or getattr(t, "title", "Sin título"),
+                "artist": t.artist.name if getattr(t, "artist", None) else "Artista Desconocido",
+                "album": t.album.name if getattr(t, "album", None) else "Álbum Desconocido",
+                "duration": getattr(t, "duration", None),
+                "audio_quality": _extract_audio_quality(t),
+            })
+        _sync_session_tokens(session)
+        return results
+    except Exception as e:
+        logger.error(f"Error en get_similar_tracks({track_id}): {e}", exc_info=True)
+        return []
+
+
+@mcp.tool()
+def get_genres_and_moods() -> Dict[str, Any]:
+    """
+    Lista los géneros musicales y estados de ánimo (moods) editoriales oficiales disponibles en TIDAL.
+
+    Retorna:
+        Diccionario con las listas 'genres' y 'moods'.
+    """
+    genres = []
+    moods = []
+    try:
+        session = get_tidal_session()
+
+        # Géneros editoriales
+        try:
+            g_page = session.genres()
+            for cat in getattr(g_page, "categories", []) or []:
+                for item in getattr(cat, "items", []) or []:
+                    name = getattr(item, "name", getattr(item, "title", None))
+                    if name:
+                        genres.append({
+                            "name": name,
+                            "api_path": getattr(item, "api_path", None),
+                        })
+        except Exception as eg:
+            logger.warning(f"Error al obtener géneros de TIDAL: {eg}")
+
+        # Estados de ánimo (Moods)
+        try:
+            m_page = session.moods()
+            for cat in getattr(m_page, "categories", []) or []:
+                for item in getattr(cat, "items", []) or []:
+                    name = getattr(item, "name", getattr(item, "title", None))
+                    if name:
+                        moods.append({
+                            "name": name,
+                            "api_path": getattr(item, "api_path", None),
+                        })
+        except Exception as em:
+            logger.warning(f"Error al obtener moods de TIDAL: {em}")
+
+        _sync_session_tokens(session)
+    except Exception as e:
+        logger.error(f"Error en get_genres_and_moods(): {e}", exc_info=True)
+
+    return {
+        "genres": genres,
+        "moods": moods,
+    }
+
+
+@mcp.tool()
+def get_my_mixes() -> List[Dict[str, Any]]:
+    """
+    Consulta los mixes personalizados y la selección 'My Daily Discovery'
+    generados por el algoritmo de TIDAL exclusivamente para el usuario autenticado.
+
+    Retorna:
+        Lista de mixes con id, title, sub_title y mix_type.
+    """
+    try:
+        session = get_tidal_session()
+        mix_page = session.mixes()
+        mixes = []
+
+        for cat in getattr(mix_page, "categories", []) or []:
+            for item in getattr(cat, "items", []) or []:
+                mixes.append({
+                    "id": getattr(item, "id", None),
+                    "title": getattr(item, "title", "Sin título"),
+                    "sub_title": getattr(item, "sub_title", ""),
+                    "mix_type": getattr(item, "mix_type", None),
+                })
+        _sync_session_tokens(session)
+        return mixes
+    except Exception as e:
+        logger.error(f"Error en get_my_mixes(): {e}", exc_info=True)
+        return []
+
+
+# ==============================================================================
+# HERRAMIENTAS MCP: [GESTIÓN DE PLAYLISTS]
+# ==============================================================================
 
 @mcp.tool()
 def get_my_playlists() -> List[Dict[str, Any]]:
     """
-    Lista las playlists del usuario autenticado en TIDAL (tanto las creadas como las guardadas en favoritos).
+    Lista las playlists de la cuenta del usuario en TIDAL (tanto las creadas como las guardadas en favoritos).
 
     Retorna:
-        Lista de diccionarios con:
-        - id: Identificador único de la playlist.
-        - title: Nombre de la playlist.
-        - number_of_tracks: Número de canciones en la playlist.
-        - type: Tipo ('created' para creadas por el usuario o 'favorite' para guardadas).
+        Lista de playlists con id, title, name, number_of_tracks y type ('created' o 'favorite').
     """
-    session = get_tidal_session()
-    seen_ids = set()
     playlists = []
-
-    # 1. Playlists creadas por el usuario
+    seen_ids = set()
     try:
-        user_playlists = session.user.playlists()
-        for p in user_playlists:
-            pid = str(p.id)
-            if pid not in seen_ids:
-                seen_ids.add(pid)
-                playlists.append({
-                    "id": pid,
-                    "title": getattr(p, "name", "Sin título"),
-                    "number_of_tracks": getattr(p, "num_tracks", 0),
-                    "type": "created",
-                })
-    except Exception as e:
-        logger.warning(f"Error al obtener playlists creadas: {e}")
+        session = get_tidal_session()
 
-    # 2. Playlists marcadas como favoritas
-    try:
-        fav_playlists = session.user.favorites.playlists()
-        for p in fav_playlists:
-            pid = str(p.id)
-            if pid not in seen_ids:
-                seen_ids.add(pid)
-                playlists.append({
-                    "id": pid,
-                    "title": getattr(p, "name", "Sin título"),
-                    "number_of_tracks": getattr(p, "num_tracks", 0),
-                    "type": "favorite",
-                })
-    except Exception as e:
-        logger.warning(f"Error al obtener playlists favoritas: {e}")
+        # 1. Playlists creadas por el usuario
+        try:
+            user_playlists = session.user.playlists() or []
+            for p in user_playlists:
+                pid = str(p.id)
+                if pid not in seen_ids:
+                    seen_ids.add(pid)
+                    title = getattr(p, "name", "Sin título")
+                    playlists.append({
+                        "id": pid,
+                        "title": title,
+                        "name": title,
+                        "number_of_tracks": getattr(p, "num_tracks", 0),
+                        "type": "created",
+                    })
+        except Exception as e_user:
+            logger.warning(f"Error al obtener playlists creadas: {e_user}")
 
-    _sync_session_tokens(session)
+        # 2. Playlists marcadas como favoritas
+        try:
+            fav_playlists = session.user.favorites.playlists() or []
+            for p in fav_playlists:
+                pid = str(p.id)
+                if pid not in seen_ids:
+                    seen_ids.add(pid)
+                    title = getattr(p, "name", "Sin título")
+                    playlists.append({
+                        "id": pid,
+                        "title": title,
+                        "name": title,
+                        "number_of_tracks": getattr(p, "num_tracks", 0),
+                        "type": "favorite",
+                    })
+        except Exception as e_fav:
+            logger.warning(f"Error al obtener playlists favoritas: {e_fav}")
+
+        _sync_session_tokens(session)
+    except Exception as e:
+        logger.error(f"Error en get_my_playlists(): {e}", exc_info=True)
+
     return playlists
 
 
 @mcp.tool()
-def create_playlist(name: str, description: str = "") -> Dict[str, Any]:
+def get_playlist_tracks(playlist_id: str, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
+    """
+    Inspecciona el contenido interno de una playlist de TIDAL por su ID.
+
+    Parámetros:
+        playlist_id: ID alfanumérico/UUID de la playlist (ej: "f5617bb7-1c32-4051-8c93-3bb570d2be09").
+        limit: Cantidad de canciones a obtener (por defecto 100).
+        offset: Desplazamiento inicial para paginación (por defecto 0).
+
+    Retorna:
+        Lista de canciones con id, title, artist, album y duration.
+    """
+    try:
+        session = get_tidal_session()
+        pl = session.playlist(playlist_id)
+        tracks = pl.tracks(limit=limit, offset=offset) or []
+
+        results = []
+        for t in tracks:
+            results.append({
+                "id": int(t.id) if str(t.id).isdigit() else t.id,
+                "title": t.name or getattr(t, "title", "Sin título"),
+                "artist": t.artist.name if getattr(t, "artist", None) else "Artista Desconocido",
+                "album": t.album.name if getattr(t, "album", None) else "Álbum Desconocido",
+                "duration": getattr(t, "duration", None),
+            })
+        _sync_session_tokens(session)
+        return results
+    except Exception as e:
+        logger.error(f"Error en get_playlist_tracks('{playlist_id}'): {e}", exc_info=True)
+        return []
+
+
+@mcp.tool()
+def create_playlist(title: str, description: str = "") -> Dict[str, Any]:
     """
     Crea una nueva playlist en la cuenta de TIDAL del usuario.
 
     Parámetros:
-        name: Nombre o título de la nueva playlist.
+        title: Nombre o título de la nueva playlist.
         description: Descripción opcional para la playlist.
 
     Retorna:
-        Diccionario con confirmación del estado, ID de la playlist creada y mensaje descriptivo.
+        Diccionario con status, playlist_id, title, description y mensaje descriptivo.
     """
-    session = get_tidal_session()
-    new_pl = session.user.create_playlist(title=name, description=description)
-    _sync_session_tokens(session)
-    return {
-        "status": "success",
-        "playlist_id": str(new_pl.id),
-        "title": str(new_pl.name),
-        "description": description,
-        "message": f"Playlist '{name}' creada exitosamente en TIDAL.",
-    }
+    try:
+        session = get_tidal_session()
+        new_pl = session.user.create_playlist(title=title, description=description)
+        _sync_session_tokens(session)
+        return {
+            "status": "success",
+            "playlist_id": str(new_pl.id),
+            "title": str(new_pl.name),
+            "description": description,
+            "message": f"Playlist '{title}' creada exitosamente en TIDAL.",
+        }
+    except Exception as e:
+        logger.error(f"Error en create_playlist('{title}'): {e}", exc_info=True)
+        return {
+            "status": "error",
+            "message": f"No se pudo crear la playlist: {e}",
+        }
 
 
 @mcp.tool()
-def add_tracks_to_playlist(playlist_id: str, track_ids: List[str]) -> Dict[str, Any]:
+def add_tracks_to_playlist(playlist_id: str, track_ids: List[int]) -> Dict[str, Any]:
     """
-    Agrega una lista de IDs de canciones a una playlist existente del usuario.
+    Agrega una lista de pistas a una playlist existente del usuario.
 
     Parámetros:
         playlist_id: ID de la playlist destino.
-        track_ids: Lista de identificadores de canciones (ej: ["1550546", "121069660"]).
+        track_ids: Lista de IDs numéricos de canciones a agregar.
 
     Retorna:
         Diccionario con el resultado de la operación, cantidad de temas agregados y estado.
     """
-    session = get_tidal_session()
-    cleaned_ids = [str(tid).strip() for tid in track_ids if str(tid).strip()]
-    if not cleaned_ids:
+    try:
+        session = get_tidal_session()
+        cleaned_ids = [str(tid).strip() for tid in track_ids if str(tid).strip()]
+        if not cleaned_ids:
+            return {
+                "status": "error",
+                "playlist_id": playlist_id,
+                "message": "La lista de track_ids está vacía o no contiene IDs válidos.",
+            }
+
+        target_playlist = session.playlist(playlist_id)
+        added = target_playlist.add(cleaned_ids)
+        _sync_session_tokens(session)
+
+        added_count = len(added) if added else len(cleaned_ids)
+        playlist_name = getattr(target_playlist, "name", playlist_id)
+
+        return {
+            "status": "success",
+            "playlist_id": str(playlist_id),
+            "playlist_name": str(playlist_name),
+            "added_count": added_count,
+            "added_tracks": added or cleaned_ids,
+            "message": f"Se agregaron {added_count} canciones a la playlist '{playlist_name}'.",
+        }
+    except Exception as e:
+        logger.error(f"Error en add_tracks_to_playlist('{playlist_id}'): {e}", exc_info=True)
         return {
             "status": "error",
-            "message": "La lista de 'track_ids' está vacía o no contiene IDs válidos.",
+            "playlist_id": playlist_id,
+            "message": f"Error al agregar canciones a la playlist: {e}",
         }
-
-    target_playlist = session.playlist(playlist_id)
-    added = target_playlist.add(cleaned_ids)
-    _sync_session_tokens(session)
-
-    added_count = len(added) if added else len(cleaned_ids)
-    playlist_name = getattr(target_playlist, "name", playlist_id)
-
-    return {
-        "status": "success",
-        "playlist_id": str(playlist_id),
-        "playlist_name": str(playlist_name),
-        "added_count": added_count,
-        "added_tracks": added or cleaned_ids,
-        "message": f"Se agregaron {added_count} canciones a la playlist '{playlist_name}'.",
-    }
 
 
 @mcp.tool()
-def get_track_details(track_id: str) -> Dict[str, Any]:
+def remove_tracks_from_playlist(playlist_id: str, track_ids: List[int]) -> Dict[str, Any]:
     """
-    Obtiene metadatos profundos de una pista en TIDAL, incluyendo créditos completos
-    (productores, ingenieros de mezcla/masterización, compositores), calidad máxima e ISRC.
+    Elimina pistas de una playlist propia por ID utilizando pl.remove_by_id().
 
     Parámetros:
-        track_id: ID de la canción en TIDAL.
+        playlist_id: ID de la playlist.
+        track_ids: Lista de IDs numéricos de canciones a remover.
 
     Retorna:
-        Diccionario detallado con:
-        - id: Identificador de la pista.
-        - title: Título del tema.
-        - artist: Artista principal.
-        - album: Nombre del álbum.
-        - isrc: Código internacional estándar de grabación (ISRC).
-        - max_quality: Máxima fidelidad de audio disponible (Hi-Res Lossless, FLAC, etc.).
-        - audio_modes: Modos de audio (STEREO, DOLBY_ATMOS).
-        - available_formats: Formatos de audio disponibles.
-        - duration_seconds: Duración en segundos.
-        - producers: Lista de productores.
-        - engineers: Lista de ingenieros (mezcla, masterización, sonido).
-        - writers_and_composers: Lista de compositores y letristas.
-        - all_credits: Lista completa y categorizada de todos los créditos registrados.
+        Diccionario con status, removed_count, removed_tracks y failed_tracks.
     """
-    session = get_tidal_session()
-    track = session.track(track_id)
-
-    # Consultar créditos detallados
-    credits_endpoint = f"tracks/{track_id}/credits"
-    credits_data = []
     try:
-        credits_resp = session.request.request("GET", credits_endpoint)
-        if credits_resp.ok:
-            credits_data = credits_resp.json()
+        session = get_tidal_session()
+        cleaned_ids = [str(tid).strip() for tid in track_ids if str(tid).strip()]
+        if not cleaned_ids:
+            return {
+                "status": "error",
+                "playlist_id": playlist_id,
+                "message": "La lista track_ids está vacía.",
+            }
+
+        # Instanciar como UserPlaylist para invocar remove_by_id
+        target_playlist = tidalapi.UserPlaylist(session, playlist_id)
+        removed = []
+        failed = []
+
+        for tid in cleaned_ids:
+            try:
+                ok = target_playlist.remove_by_id(tid)
+                if ok:
+                    removed.append(int(tid) if tid.isdigit() else tid)
+                else:
+                    failed.append(int(tid) if tid.isdigit() else tid)
+            except Exception as e_track:
+                logger.warning(f"Error al remover pista {tid} de playlist {playlist_id}: {e_track}")
+                failed.append(int(tid) if tid.isdigit() else tid)
+
+        _sync_session_tokens(session)
+        status = "success" if removed and not failed else ("partial" if removed else "error")
+        return {
+            "status": status,
+            "playlist_id": playlist_id,
+            "removed_count": len(removed),
+            "removed_tracks": removed,
+            "failed_tracks": failed,
+            "message": f"Se eliminaron {len(removed)} canciones de la playlist {playlist_id}.",
+        }
     except Exception as e:
-        logger.warning(f"No fue posible consultar créditos para track {track_id}: {e}")
+        logger.error(f"Error en remove_tracks_from_playlist('{playlist_id}'): {e}", exc_info=True)
+        return {
+            "status": "error",
+            "playlist_id": playlist_id,
+            "message": f"Error al remover canciones de la playlist: {e}",
+        }
 
-    producers = []
-    engineers = []
-    writers = []
-    all_credits = []
 
-    for item in credits_data:
-        role = item.get("type", "Colaborador")
-        contributors = [c.get("name") for c in item.get("contributors", []) if c.get("name")]
-        all_credits.append({
-            "role": role,
-            "contributors": contributors,
-        })
-        role_lower = role.lower()
-        if "producer" in role_lower:
-            producers.extend(contributors)
-        elif any(k in role_lower for k in ["engineer", "mastering", "mix", "sound", "recording"]):
-            engineers.extend(contributors)
-        elif any(k in role_lower for k in ["writer", "composer", "lyricist", "author"]):
-            writers.extend(contributors)
+@mcp.tool()
+def delete_playlist(playlist_id: str) -> Dict[str, Any]:
+    """
+    Borra permanentemente una playlist creada por el usuario utilizando pl.delete().
 
-    # Determinar calidad máxima
-    if getattr(track, "is_hi_res_lossless", False):
-        max_quality = "Hi-Res Lossless (hasta 24-bit/192kHz)"
-    elif getattr(track, "is_lossless", False):
-        max_quality = "FLAC / Lossless (16-bit/44.1kHz)"
-    elif getattr(track, "is_dolby_atmos", False):
-        max_quality = "Dolby Atmos Spatial Audio"
-    else:
-        max_quality = getattr(track, "audio_quality", "STANDARD")
+    Parámetros:
+        playlist_id: ID de la playlist a eliminar.
 
-    result = {
-        "id": str(track.id),
-        "title": track.name or getattr(track, "title", "Sin título"),
-        "artist": track.artist.name if getattr(track, "artist", None) else "Artista Desconocido",
-        "album": track.album.name if getattr(track, "album", None) else "Álbum Desconocido",
-        "isrc": getattr(track, "isrc", None),
-        "max_quality": max_quality,
-        "audio_modes": getattr(track, "audio_modes", []),
-        "available_formats": _extract_track_formats(track),
-        "duration_seconds": getattr(track, "duration", None),
-        "producers": list(dict.fromkeys(producers)),
-        "engineers": list(dict.fromkeys(engineers)),
-        "writers_and_composers": list(dict.fromkeys(writers)),
-        "all_credits": all_credits,
-    }
-    _sync_session_tokens(session)
-    return result
+    Retorna:
+        Diccionario con status y confirmación de eliminación.
+    """
+    try:
+        session = get_tidal_session()
+        pl = tidalapi.UserPlaylist(session, playlist_id)
+        ok = pl.delete()
+        _sync_session_tokens(session)
+        return {
+            "status": "success" if ok else "error",
+            "playlist_id": playlist_id,
+            "message": f"Playlist {playlist_id} eliminada exitosamente de TIDAL." if ok else f"No se pudo eliminar la playlist {playlist_id}.",
+        }
+    except Exception as e:
+        logger.error(f"Error en delete_playlist('{playlist_id}'): {e}", exc_info=True)
+        return {
+            "status": "error",
+            "playlist_id": playlist_id,
+            "message": f"Error al eliminar la playlist: {e}",
+        }
 
+
+@mcp.tool()
+def edit_playlist_info(playlist_id: str, title: Optional[str] = None, description: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Edita el título y/o la descripción de una playlist creada por el usuario.
+
+    Parámetros:
+        playlist_id: ID de la playlist.
+        title: Nuevo título (opcional).
+        description: Nueva descripción (opcional).
+
+    Retorna:
+        Diccionario con status, título y descripción actualizados.
+    """
+    try:
+        session = get_tidal_session()
+        pl = tidalapi.UserPlaylist(session, playlist_id)
+        ok = pl.edit(title=title, description=description)
+        _sync_session_tokens(session)
+        return {
+            "status": "success" if ok else "error",
+            "playlist_id": playlist_id,
+            "title": title or getattr(pl, "name", ""),
+            "description": description or getattr(pl, "description", ""),
+            "message": f"Playlist {playlist_id} actualizada exitosamente." if ok else f"No se pudo editar la playlist {playlist_id}.",
+        }
+    except Exception as e:
+        logger.error(f"Error en edit_playlist_info('{playlist_id}'): {e}", exc_info=True)
+        return {
+            "status": "error",
+            "playlist_id": playlist_id,
+            "message": f"Error al editar la información de la playlist: {e}",
+        }
+
+
+# ==============================================================================
+# HERRAMIENTAS MCP: [BIBLIOTECA Y FAVORITOS]
+# ==============================================================================
 
 @mcp.tool()
 def get_my_favorite_tracks(limit: int = 20) -> List[Dict[str, Any]]:
     """
-    Lista las canciones favoritas más recientes guardadas en la cuenta del usuario en TIDAL.
+    Lista las canciones favoritas más recientes guardadas en la biblioteca del usuario en TIDAL.
 
     Parámetros:
         limit: Cantidad máxima de pistas a devolver (por defecto 20).
 
     Retorna:
-        Lista de canciones favoritas con ID, título, artista, álbum, duración y formatos disponibles.
+        Lista de canciones favoritas con id, title, artist, album, duration, audio_quality y available_formats.
     """
-    session = get_tidal_session()
-    fav_tracks = session.user.favorites.tracks(limit=limit)
+    try:
+        session = get_tidal_session()
+        fav_tracks = session.user.favorites.tracks(limit=limit) or []
 
-    results = []
-    for t in fav_tracks:
-        results.append({
-            "id": str(t.id),
-            "title": t.name or getattr(t, "title", "Sin título"),
-            "artist": t.artist.name if getattr(t, "artist", None) else "Artista Desconocido",
-            "album": t.album.name if getattr(t, "album", None) else "Álbum Desconocido",
-            "duration_seconds": getattr(t, "duration", None),
-            "available_formats": _extract_track_formats(t),
-        })
-    _sync_session_tokens(session)
-    return results
+        results = []
+        for t in fav_tracks:
+            results.append({
+                "id": int(t.id) if str(t.id).isdigit() else t.id,
+                "title": t.name or getattr(t, "title", "Sin título"),
+                "artist": t.artist.name if getattr(t, "artist", None) else "Artista Desconocido",
+                "album": t.album.name if getattr(t, "album", None) else "Álbum Desconocido",
+                "duration": getattr(t, "duration", None),
+                "audio_quality": _extract_audio_quality(t),
+                "available_formats": _extract_track_formats(t),
+            })
+        _sync_session_tokens(session)
+        return results
+    except Exception as e:
+        logger.error(f"Error en get_my_favorite_tracks(): {e}", exc_info=True)
+        return []
+
+
+@mcp.tool()
+def add_favorite_track(track_id: int) -> Dict[str, Any]:
+    """
+    Agrega una canción a los favoritos de la biblioteca del usuario.
+
+    Parámetros:
+        track_id: ID numérico de la canción.
+
+    Retorna:
+        Diccionario con status y confirmación.
+    """
+    try:
+        session = get_tidal_session()
+        ok = session.user.favorites.add_track(str(track_id))
+        _sync_session_tokens(session)
+        return {
+            "status": "success" if ok else "error",
+            "track_id": track_id,
+            "message": f"Pista {track_id} agregada exitosamente a favoritos." if ok else f"No se pudo agregar la pista {track_id} a favoritos.",
+        }
+    except Exception as e:
+        logger.error(f"Error en add_favorite_track({track_id}): {e}", exc_info=True)
+        return {
+            "status": "error",
+            "track_id": track_id,
+            "message": f"Error al agregar pista a favoritos: {e}",
+        }
+
+
+@mcp.tool()
+def remove_favorite_track(track_id: int) -> Dict[str, Any]:
+    """
+    Elimina una canción de los favoritos de la biblioteca del usuario.
+
+    Parámetros:
+        track_id: ID numérico de la canción.
+
+    Retorna:
+        Diccionario con status y confirmación.
+    """
+    try:
+        session = get_tidal_session()
+        ok = session.user.favorites.remove_track(str(track_id))
+        _sync_session_tokens(session)
+        return {
+            "status": "success" if ok else "error",
+            "track_id": track_id,
+            "message": f"Pista {track_id} eliminada exitosamente de favoritos." if ok else f"No se pudo remover la pista {track_id} de favoritos.",
+        }
+    except Exception as e:
+        logger.error(f"Error en remove_favorite_track({track_id}): {e}", exc_info=True)
+        return {
+            "status": "error",
+            "track_id": track_id,
+            "message": f"Error al eliminar pista de favoritos: {e}",
+        }
+
+
+@mcp.tool()
+def get_my_favorite_albums(limit: int = 20) -> List[Dict[str, Any]]:
+    """
+    Lista los álbumes guardados como favoritos en la biblioteca del usuario.
+
+    Parámetros:
+        limit: Cantidad máxima de álbumes a retornar (por defecto 20).
+
+    Retorna:
+        Lista de álbumes con id, title, artist, release_date y num_tracks.
+    """
+    try:
+        session = get_tidal_session()
+        fav_albums = session.user.favorites.albums(limit=limit) or []
+
+        results = []
+        for alb in fav_albums:
+            results.append({
+                "id": int(alb.id) if str(alb.id).isdigit() else alb.id,
+                "title": getattr(alb, "name", "Sin título"),
+                "artist": alb.artist.name if getattr(alb, "artist", None) else "Artista Desconocido",
+                "release_date": _format_date(getattr(alb, "release_date", None)),
+                "num_tracks": getattr(alb, "num_tracks", None),
+            })
+        _sync_session_tokens(session)
+        return results
+    except Exception as e:
+        logger.error(f"Error en get_my_favorite_albums(): {e}", exc_info=True)
+        return []
+
+
+@mcp.tool()
+def add_favorite_album(album_id: int) -> Dict[str, Any]:
+    """
+    Agrega un álbum a los favoritos de la biblioteca del usuario.
+
+    Parámetros:
+        album_id: ID numérico del álbum.
+
+    Retorna:
+        Diccionario con status y confirmación.
+    """
+    try:
+        session = get_tidal_session()
+        ok = session.user.favorites.add_album(str(album_id))
+        _sync_session_tokens(session)
+        return {
+            "status": "success" if ok else "error",
+            "album_id": album_id,
+            "message": f"Álbum {album_id} agregado exitosamente a favoritos." if ok else f"No se pudo agregar el álbum {album_id} a favoritos.",
+        }
+    except Exception as e:
+        logger.error(f"Error en add_favorite_album({album_id}): {e}", exc_info=True)
+        return {
+            "status": "error",
+            "album_id": album_id,
+            "message": f"Error al agregar álbum a favoritos: {e}",
+        }
+
+
+@mcp.tool()
+def remove_favorite_album(album_id: int) -> Dict[str, Any]:
+    """
+    Elimina un álbum de los favoritos de la biblioteca del usuario.
+
+    Parámetros:
+        album_id: ID numérico del álbum.
+
+    Retorna:
+        Diccionario con status y confirmación.
+    """
+    try:
+        session = get_tidal_session()
+        ok = session.user.favorites.remove_album(str(album_id))
+        _sync_session_tokens(session)
+        return {
+            "status": "success" if ok else "error",
+            "album_id": album_id,
+            "message": f"Álbum {album_id} eliminado exitosamente de favoritos." if ok else f"No se pudo remover el álbum {album_id} de favoritos.",
+        }
+    except Exception as e:
+        logger.error(f"Error en remove_favorite_album({album_id}): {e}", exc_info=True)
+        return {
+            "status": "error",
+            "album_id": album_id,
+            "message": f"Error al eliminar álbum de favoritos: {e}",
+        }
+
+
+@mcp.tool()
+def get_my_favorite_artists(limit: int = 20) -> List[Dict[str, Any]]:
+    """
+    Lista los artistas guardados como favoritos en la biblioteca del usuario.
+
+    Parámetros:
+        limit: Cantidad máxima de artistas a retornar (por defecto 20).
+
+    Retorna:
+        Lista de artistas con id y name.
+    """
+    try:
+        session = get_tidal_session()
+        fav_artists = session.user.favorites.artists(limit=limit) or []
+
+        results = []
+        for art in fav_artists:
+            results.append({
+                "id": int(art.id) if str(art.id).isdigit() else art.id,
+                "name": getattr(art, "name", "Desconocido"),
+            })
+        _sync_session_tokens(session)
+        return results
+    except Exception as e:
+        logger.error(f"Error en get_my_favorite_artists(): {e}", exc_info=True)
+        return []
+
+
+@mcp.tool()
+def add_favorite_artist(artist_id: int) -> Dict[str, Any]:
+    """
+    Agrega un artista a los favoritos de la biblioteca del usuario.
+
+    Parámetros:
+        artist_id: ID numérico del artista.
+
+    Retorna:
+        Diccionario con status y confirmación.
+    """
+    try:
+        session = get_tidal_session()
+        ok = session.user.favorites.add_artist(str(artist_id))
+        _sync_session_tokens(session)
+        return {
+            "status": "success" if ok else "error",
+            "artist_id": artist_id,
+            "message": f"Artista {artist_id} agregado exitosamente a favoritos." if ok else f"No se pudo agregar el artista {artist_id} a favoritos.",
+        }
+    except Exception as e:
+        logger.error(f"Error en add_favorite_artist({artist_id}): {e}", exc_info=True)
+        return {
+            "status": "error",
+            "artist_id": artist_id,
+            "message": f"Error al agregar artista a favoritos: {e}",
+        }
+
+
+@mcp.tool()
+def remove_favorite_artist(artist_id: int) -> Dict[str, Any]:
+    """
+    Elimina un artista de los favoritos de la biblioteca del usuario.
+
+    Parámetros:
+        artist_id: ID numérico del artista.
+
+    Retorna:
+        Diccionario con status y confirmación.
+    """
+    try:
+        session = get_tidal_session()
+        ok = session.user.favorites.remove_artist(str(artist_id))
+        _sync_session_tokens(session)
+        return {
+            "status": "success" if ok else "error",
+            "artist_id": artist_id,
+            "message": f"Artista {artist_id} eliminado exitosamente de favoritos." if ok else f"No se pudo remover el artista {artist_id} de favoritos.",
+        }
+    except Exception as e:
+        logger.error(f"Error en remove_favorite_artist({artist_id}): {e}", exc_info=True)
+        return {
+            "status": "error",
+            "artist_id": artist_id,
+            "message": f"Error al eliminar artista de favoritos: {e}",
+        }
 
 
 # ==============================================================================
-# TRANSPORTE STREAMABLE-HTTP Y SSE (APLICACIÓN WEB ASGI)
+# TRANSPORTE WEB ASGI (SSE Y STREAMABLE-HTTP CON SOPORTE CORS COMPLETO)
 # ==============================================================================
-
-import os
-from typing import Any
-from starlette.applications import Starlette
-from starlette.middleware.cors import CORSMiddleware
-from starlette.responses import JSONResponse, Response
-from starlette.routing import Mount, Route
-from starlette.types import Receive, Scope, Send
-from mcp.server.transport_security import TransportSecuritySettings
-
 
 class RequestLoggingAndCorsMiddleware:
     """
     Middleware ASGI que:
     1. Registra en consola cada petición HTTP entrante y su respuesta en tiempo real.
     2. Responde inmediatamente a preflights OPTIONS con status 200 y cabeceras CORS permisivas.
-    3. Asegura que las cabeceras CORS estén presentes en todas las respuestas para Gemini Spark.
+    3. Asegura que las cabeceras CORS estén presentes en todas las respuestas para Gemini Spark y otros clientes.
     """
 
     def __init__(self, app):
@@ -564,7 +1288,7 @@ class RequestLoggingAndCorsMiddleware:
             await send({"type": "http.response.body", "body": b""})
             return
 
-        # Para GET /mcp que no sea streaming SSE (sondas de validación de Google Spark)
+        # Para GET /mcp que no sea streaming SSE (sondas de inspección)
         if method == "GET" and path in ("/mcp", "/mcp/"):
             if "text/event-stream" not in accept:
                 resp = JSONResponse({
@@ -587,7 +1311,6 @@ class RequestLoggingAndCorsMiddleware:
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
                 status = message.get("status", 200)
-                # Inyectar cabecera CORS en la respuesta si no está presente
                 msg_headers = list(message.get("headers", []))
                 has_cors = any(h[0].lower() == b"access-control-allow-origin" for h in msg_headers)
                 if not has_cors:
@@ -604,10 +1327,11 @@ class RequestLoggingAndCorsMiddleware:
 
 def create_app(public_url: str = "") -> Starlette:
     """
-    Crea la aplicación web ASGI para el servidor MCP con:
-    - Transporte nativo StreamableHTTP en /mcp (compatible con JSON-RPC initialize POST y GET)
-    - Respuestas inmediatas a sondas GET en / y /mcp sin dar 400 ni 404
-    - Soporte CORS completo para Google Spark
+    Crea la aplicación web ASGI completa soportando:
+    - Transporte StreamableHTTP en /mcp
+    - Transporte SSE en /sse y /messages
+    - Sonda de salud y respuesta en raíz /
+    - CORS permisivo para Gemini Spark y web clients
     """
     if public_url:
         os.environ["PUBLIC_URL"] = public_url
@@ -618,43 +1342,47 @@ def create_app(public_url: str = "") -> Starlette:
         allowed_origins=["*"],
     )
 
-    # 1. Instanciar la app oficial de StreamableHTTP de MCPServer
     streamable_app = mcp.streamable_http_app(
         streamable_http_path="/mcp",
         transport_security=security,
         host="0.0.0.0",
     )
 
-    # 2. Rutas adicionales para la raíz y compatibilidad
+    sse_app = mcp.sse_app(
+        sse_path="/sse",
+        message_path="/messages/",
+        transport_security=security,
+        host="0.0.0.0",
+    )
+
     async def root_probe(request):
         pub = os.environ.get("PUBLIC_URL", str(request.base_url).rstrip("/"))
         return JSONResponse({
             "name": "Tidal Assistant",
             "protocol": "mcp",
             "version": "1.0",
-            "transport": "streamable-http",
             "status": "ready",
-            "endpoint": f"{pub}/mcp",
-            "message": "Servidor MCP de TIDAL activo y listo para conexiones de Gemini Spark.",
+            "transports": {
+                "sse": f"{pub}/sse",
+                "streamable-http": f"{pub}/mcp",
+            },
+            "message": "Servidor FastMCP de TIDAL activo y listo con 26 herramientas.",
         }, headers={"Access-Control-Allow-Origin": "*"})
 
     routes = [
         Route("/", endpoint=root_probe, methods=["GET", "HEAD"]),
-        # Montar la aplicación StreamableHTTP directamente
+        Mount("/sse", app=sse_app),
+        Mount("/messages", app=sse_app),
         Mount("", app=streamable_app),
     ]
 
-    # Usar el lifespan del session_manager de StreamableHTTP
     app = Starlette(
         debug=False,
         routes=routes,
         lifespan=streamable_app.router.lifespan_context,
     )
 
-    # Middleware ASGI de registro y cabeceras CORS
     app.add_middleware(RequestLoggingAndCorsMiddleware)
-
-    # Middleware CORS de Starlette
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -667,32 +1395,81 @@ def create_app(public_url: str = "") -> Starlette:
     return app
 
 
-def run_server(host: str = "0.0.0.0", port: Optional[int] = None, public_url: str = ""):
-    """Ejecuta el servidor web MCP en el host y puerto indicados (o variable de entorno PORT)."""
+def run_sse(host: str = "0.0.0.0", port: Optional[int] = None):
+    """Ejecuta el servidor FastMCP exclusivamente con transporte SSE en host y puerto configurados."""
+    import uvicorn
+    effective_port = port if port is not None else int(os.environ.get("PORT", "8000"))
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=False,
+        allowed_hosts=["*"],
+        allowed_origins=["*"],
+    )
+    app = mcp.sse_app(
+        sse_path="/sse",
+        message_path="/messages/",
+        transport_security=security,
+        host=host,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["*"],
+    )
+    logger.info(f"Servidor FastMCP SSE activo en http://{host}:{effective_port}/sse")
+    uvicorn.run(app, host=host, port=effective_port, log_level="warning")
+
+
+def run_streamable_http(host: str = "0.0.0.0", port: Optional[int] = None, public_url: str = ""):
+    """Ejecuta la aplicación web ASGI completa con transporte StreamableHTTP y SSE unificados."""
     import uvicorn
     effective_port = port if port is not None else int(os.environ.get("PORT", "8000"))
     app = create_app(public_url=public_url)
-    logger.info(f"Servidor MCP StreamableHTTP activo en http://{host}:{effective_port}/mcp")
+    logger.info(f"Servidor FastMCP unificado activo en http://{host}:{effective_port}/mcp y /sse")
     uvicorn.run(app, host=host, port=effective_port, log_level="warning")
 
 
 # ==============================================================================
-# PUNTO DE ENTRADA
+# PUNTO DE ENTRADA PRINCIPAL
 # ==============================================================================
 
 if __name__ == "__main__":
-    import argparse
     default_port = int(os.environ.get("PORT", "8000"))
-    parser = argparse.ArgumentParser(description="TIDAL MCP Server")
-    parser.add_argument("--transport", default="streamable-http", choices=["streamable-http", "stdio"], help="Modo de transporte")
-    parser.add_argument("--host", default="0.0.0.0", help="Host a escuchar (default: 0.0.0.0)")
-    parser.add_argument("--port", type=int, default=default_port, help=f"Puerto a escuchar (default: {default_port} desde variable PORT)")
-    parser.add_argument("--public-url", default="", help="URL pública HTTPS asignada por el túnel o nube")
+    default_transport = os.environ.get("MCP_TRANSPORT", "sse")
+
+    parser = argparse.ArgumentParser(description="TIDAL FastMCP Server - Suite Completa")
+    parser.add_argument(
+        "--transport",
+        default=default_transport,
+        choices=["sse", "streamable-http", "stdio"],
+        help=f"Modo de transporte (default: {default_transport})",
+    )
+    parser.add_argument(
+        "--host",
+        default="0.0.0.0",
+        help="Host a escuchar (default: 0.0.0.0)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=default_port,
+        help=f"Puerto a escuchar (default: {default_port} desde variable PORT)",
+    )
+    parser.add_argument(
+        "--public-url",
+        default="",
+        help="URL pública HTTPS asignada por el túnel o entorno de nube",
+    )
     args = parser.parse_args()
 
     if args.transport == "stdio":
         logger.info("Iniciando servidor MCP de TIDAL a través de transporte stdio...")
         mcp.run(transport="stdio")
+    elif args.transport == "sse":
+        logger.info(f"Iniciando servidor FastMCP SSE en {args.host}:{args.port}/sse...")
+        run_sse(host=args.host, port=args.port)
     else:
-        logger.info(f"Iniciando servidor MCP de TIDAL en {args.host}:{args.port}/mcp...")
-        run_server(host=args.host, port=args.port, public_url=args.public_url)
+        logger.info(f"Iniciando servidor FastMCP StreamableHTTP en {args.host}:{args.port}/mcp...")
+        run_streamable_http(host=args.host, port=args.port, public_url=args.public_url)
