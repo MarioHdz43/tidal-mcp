@@ -250,7 +250,7 @@ def _clean_playlist_id(playlist_id: str) -> str:
 # ==============================================================================
 
 @mcp.tool()
-def search_tracks(query: str, limit: int = 10) -> List[Dict[str, Any]]:
+def search_tracks(query: str, limit: int = 10) -> Dict[str, Any]:
     """
     Busca canciones en el catálogo de TIDAL.
 
@@ -259,7 +259,7 @@ def search_tracks(query: str, limit: int = 10) -> List[Dict[str, Any]]:
         limit: Cantidad máxima de pistas a devolver (por defecto 10).
 
     Retorna:
-        Lista de canciones con id, title, artist, album, duration, audio_quality y formatos disponibles.
+        Diccionario con 'tracks' (lista de canciones con id, title, artist, album, duration, audio_quality y formatos) y 'count'.
     """
     try:
         session = get_tidal_session()
@@ -278,14 +278,17 @@ def search_tracks(query: str, limit: int = 10) -> List[Dict[str, Any]]:
                 "available_formats": _extract_track_formats(t),
             })
         _sync_session_tokens(session)
-        return results
+        return {
+            "tracks": results,
+            "count": len(results),
+        }
     except Exception as e:
         logger.error(f"Error en search_tracks('{query}'): {e}", exc_info=True)
-        return []
+        return {"tracks": [], "count": 0, "error": str(e)}
 
 
 @mcp.tool()
-def search_albums(query: str, limit: int = 5) -> List[Dict[str, Any]]:
+def search_albums(query: str, limit: int = 5) -> Dict[str, Any]:
     """
     Busca álbumes en el catálogo de TIDAL.
 
@@ -294,7 +297,7 @@ def search_albums(query: str, limit: int = 5) -> List[Dict[str, Any]]:
         limit: Cantidad máxima de resultados a retornar (por defecto 5).
 
     Retorna:
-        Lista de álbumes con id, title, artist, release_date y num_tracks.
+        Diccionario con 'albums' (lista de álbumes con id, title, artist, release_date y num_tracks) y 'count'.
     """
     try:
         session = get_tidal_session()
@@ -311,14 +314,17 @@ def search_albums(query: str, limit: int = 5) -> List[Dict[str, Any]]:
                 "num_tracks": getattr(alb, "num_tracks", None),
             })
         _sync_session_tokens(session)
-        return results
+        return {
+            "albums": results,
+            "count": len(results),
+        }
     except Exception as e:
         logger.error(f"Error en search_albums('{query}'): {e}", exc_info=True)
-        return []
+        return {"albums": [], "count": 0, "error": str(e)}
 
 
 @mcp.tool()
-def search_artists(query: str, limit: int = 5) -> List[Dict[str, Any]]:
+def search_artists(query: str, limit: int = 5) -> Dict[str, Any]:
     """
     Busca artistas en el catálogo de TIDAL.
 
@@ -327,7 +333,7 @@ def search_artists(query: str, limit: int = 5) -> List[Dict[str, Any]]:
         limit: Cantidad máxima de artistas a devolver (por defecto 5).
 
     Retorna:
-        Lista de artistas con id y name.
+        Diccionario con 'artists' (lista de artistas con id y name) y 'count'.
     """
     try:
         session = get_tidal_session()
@@ -341,10 +347,13 @@ def search_artists(query: str, limit: int = 5) -> List[Dict[str, Any]]:
                 "name": getattr(art, "name", "Desconocido"),
             })
         _sync_session_tokens(session)
-        return results
+        return {
+            "artists": results,
+            "count": len(results),
+        }
     except Exception as e:
         logger.error(f"Error en search_artists('{query}'): {e}", exc_info=True)
-        return []
+        return {"artists": [], "count": 0, "error": str(e)}
 
 
 @mcp.tool()
@@ -432,7 +441,7 @@ def get_track_details(track_id: int) -> Dict[str, Any]:
 
 
 @mcp.tool()
-def get_album_tracks(album_id: int) -> List[Dict[str, Any]]:
+def get_album_tracks(album_id: int) -> Dict[str, Any]:
     """
     Obtiene la lista de pistas incluidas en un álbum con su número de pista (track_num).
 
@@ -440,7 +449,7 @@ def get_album_tracks(album_id: int) -> List[Dict[str, Any]]:
         album_id: ID numérico del álbum en TIDAL.
 
     Retorna:
-        Lista de pistas con id, track_num, volume_num, title, artist, duration y audio_quality.
+        Diccionario con 'tracks' (lista de pistas con id, track_num, volume_num, title, artist, duration y audio_quality) y 'count'.
     """
     try:
         session = get_tidal_session()
@@ -459,10 +468,13 @@ def get_album_tracks(album_id: int) -> List[Dict[str, Any]]:
                 "audio_quality": _extract_audio_quality(t),
             })
         _sync_session_tokens(session)
-        return results
+        return {
+            "tracks": results,
+            "count": len(results),
+        }
     except Exception as e:
         logger.error(f"Error en get_album_tracks({album_id}): {e}", exc_info=True)
-        return []
+        return {"tracks": [], "count": 0, "error": str(e)}
 
 
 @mcp.tool()
@@ -531,7 +543,7 @@ def get_artist_details(artist_id: int) -> Dict[str, Any]:
 
 
 @mcp.tool()
-def get_artist_albums(artist_id: int, limit: int = 10) -> List[Dict[str, Any]]:
+def get_artist_albums(artist_id: int, limit: int = 10) -> Dict[str, Any]:
     """
     Consulta la discografía de un artista (álbumes, EPs y lanzamientos).
 
@@ -540,7 +552,7 @@ def get_artist_albums(artist_id: int, limit: int = 10) -> List[Dict[str, Any]]:
         limit: Cantidad máxima de álbumes a retornar (por defecto 10).
 
     Retorna:
-        Lista de álbumes con id, title, artist, release_date, year, num_tracks y type.
+        Diccionario con 'albums' (lista de álbumes con id, title, artist, release_date, year, num_tracks y type) y 'count'.
     """
     try:
         session = get_tidal_session()
@@ -559,10 +571,13 @@ def get_artist_albums(artist_id: int, limit: int = 10) -> List[Dict[str, Any]]:
                 "type": getattr(alb, "type", "ALBUM"),
             })
         _sync_session_tokens(session)
-        return results
+        return {
+            "albums": results,
+            "count": len(results),
+        }
     except Exception as e:
         logger.error(f"Error en get_artist_albums({artist_id}): {e}", exc_info=True)
-        return []
+        return {"albums": [], "count": 0, "error": str(e)}
 
 
 # ==============================================================================
@@ -570,7 +585,7 @@ def get_artist_albums(artist_id: int, limit: int = 10) -> List[Dict[str, Any]]:
 # ==============================================================================
 
 @mcp.tool()
-def get_similar_tracks(track_id: int, limit: int = 15) -> List[Dict[str, Any]]:
+def get_similar_tracks(track_id: int, limit: int = 15) -> Dict[str, Any]:
     """
     Genera una lista de recomendaciones algorítmicas nativas de TIDAL (radio del tema)
     a partir de una canción base.
@@ -580,7 +595,7 @@ def get_similar_tracks(track_id: int, limit: int = 15) -> List[Dict[str, Any]]:
         limit: Cantidad de recomendaciones a devolver (por defecto 15).
 
     Retorna:
-        Lista de pistas similares con id, title, artist, album, duration y audio_quality.
+        Diccionario con 'tracks' (lista de pistas similares con id, title, artist, album, duration y audio_quality) y 'count'.
     """
     try:
         session = get_tidal_session()
@@ -598,10 +613,13 @@ def get_similar_tracks(track_id: int, limit: int = 15) -> List[Dict[str, Any]]:
                 "audio_quality": _extract_audio_quality(t),
             })
         _sync_session_tokens(session)
-        return results
+        return {
+            "tracks": results,
+            "count": len(results),
+        }
     except Exception as e:
         logger.error(f"Error en get_similar_tracks({track_id}): {e}", exc_info=True)
-        return []
+        return {"tracks": [], "count": 0, "error": str(e)}
 
 
 @mcp.tool()
@@ -656,13 +674,13 @@ def get_genres_and_moods() -> Dict[str, Any]:
 
 
 @mcp.tool()
-def get_my_mixes() -> List[Dict[str, Any]]:
+def get_my_mixes() -> Dict[str, Any]:
     """
     Consulta los mixes personalizados y la selección 'My Daily Discovery'
     generados por el algoritmo de TIDAL exclusivamente para el usuario autenticado.
 
     Retorna:
-        Lista de mixes con id, title, sub_title y mix_type.
+        Diccionario con 'mixes' (lista de mixes con id, title, sub_title y mix_type) y 'count'.
     """
     try:
         session = get_tidal_session()
@@ -678,10 +696,13 @@ def get_my_mixes() -> List[Dict[str, Any]]:
                     "mix_type": getattr(item, "mix_type", None),
                 })
         _sync_session_tokens(session)
-        return mixes
+        return {
+            "mixes": mixes,
+            "count": len(mixes),
+        }
     except Exception as e:
         logger.error(f"Error en get_my_mixes(): {e}", exc_info=True)
-        return []
+        return {"mixes": [], "count": 0, "error": str(e)}
 
 
 # ==============================================================================
@@ -689,14 +710,14 @@ def get_my_mixes() -> List[Dict[str, Any]]:
 # ==============================================================================
 
 @mcp.tool()
-def get_my_playlists() -> List[Dict[str, Any]]:
+def get_my_playlists() -> Dict[str, Any]:
     """
     Lista las playlists de la cuenta del usuario en TIDAL consultando tanto las creadas
     por el usuario (s.user.playlists()) como las guardadas en favoritos (s.user.favorites.playlists()),
     unificándolas y eliminando duplicados por su ID.
 
     Retorna:
-        Lista de playlists con id, title, num_tracks, type ('created' o 'favorite') y description.
+        Diccionario con 'playlists' (lista de playlists con id, title, num_tracks, type ('created' o 'favorite') y description) y 'count'.
     """
     playlists = []
     seen_ids = set()
@@ -762,14 +783,17 @@ def get_my_playlists() -> List[Dict[str, Any]]:
                 continue
 
         _sync_session_tokens(s)
+        return {
+            "playlists": playlists,
+            "count": len(playlists),
+        }
     except Exception as e:
         logger.error(f"Error general en get_my_playlists(): {e}", exc_info=True)
-
-    return playlists
+        return {"playlists": playlists, "count": len(playlists), "error": str(e)}
 
 
 @mcp.tool()
-def search_playlists(query: str, limit: int = 10) -> List[Dict[str, Any]]:
+def search_playlists(query: str, limit: int = 10) -> Dict[str, Any]:
     """
     Busca playlists en el catálogo público o editorial de TIDAL por texto en caso de que una
     lista no esté en favoritos pero se quiera consultar.
@@ -779,7 +803,7 @@ def search_playlists(query: str, limit: int = 10) -> List[Dict[str, Any]]:
         limit: Cantidad máxima de playlists a retornar (por defecto 10).
 
     Retorna:
-        Lista de playlists encontradas con id, title, num_tracks, creator y description.
+        Diccionario con 'playlists' (lista de playlists encontradas con id, title, num_tracks, creator y description) y 'count'.
     """
     try:
         session = get_session()
@@ -802,14 +826,17 @@ def search_playlists(query: str, limit: int = 10) -> List[Dict[str, Any]]:
                 "description": desc,
             })
         _sync_session_tokens(session)
-        return results
+        return {
+            "playlists": results,
+            "count": len(results),
+        }
     except Exception as e:
         logger.error(f"Error en search_playlists('{query}'): {e}", exc_info=True)
-        return []
+        return {"playlists": [], "count": 0, "error": str(e)}
 
 
 @mcp.tool()
-def get_playlist_tracks(playlist_id: str, limit: int = 150, offset: int = 0) -> List[Dict[str, Any]]:
+def get_playlist_tracks(playlist_id: str, limit: int = 150, offset: int = 0) -> Dict[str, Any]:
     """
     Inspecciona el contenido interno de una playlist de TIDAL por su ID o URL completa.
 
@@ -819,7 +846,7 @@ def get_playlist_tracks(playlist_id: str, limit: int = 150, offset: int = 0) -> 
         offset: Desplazamiento inicial para paginación (por defecto 0).
 
     Retorna:
-        Lista de canciones con id, title, artist, album, duration, year, release_date y audio_quality.
+        Diccionario con 'tracks' (lista de canciones con id, title, artist, album, duration, year, release_date y audio_quality) y 'count'.
     """
     result = []
     try:
@@ -884,10 +911,13 @@ def get_playlist_tracks(playlist_id: str, limit: int = 150, offset: int = 0) -> 
                 continue
 
         _sync_session_tokens(s)
+        return {
+            "tracks": result,
+            "count": len(result),
+        }
     except Exception as e:
         logger.error(f"Error general en get_playlist_tracks('{playlist_id}'): {e}", exc_info=True)
-
-    return result
+        return {"tracks": result, "count": len(result), "error": str(e)}
 
 
 @mcp.tool()
@@ -1097,7 +1127,7 @@ def edit_playlist_info(playlist_id: str, title: Optional[str] = None, descriptio
 # ==============================================================================
 
 @mcp.tool()
-def get_my_favorite_tracks(limit: int = 20) -> List[Dict[str, Any]]:
+def get_my_favorite_tracks(limit: int = 20) -> Dict[str, Any]:
     """
     Lista las canciones favoritas más recientes guardadas en la biblioteca del usuario en TIDAL.
 
@@ -1105,7 +1135,7 @@ def get_my_favorite_tracks(limit: int = 20) -> List[Dict[str, Any]]:
         limit: Cantidad máxima de pistas a devolver (por defecto 20).
 
     Retorna:
-        Lista de canciones favoritas con id, title, artist, album, duration, audio_quality y available_formats.
+        Diccionario con 'tracks' (lista de canciones favoritas con id, title, artist, album, duration, audio_quality y available_formats) y 'count'.
     """
     try:
         session = get_tidal_session()
@@ -1123,10 +1153,13 @@ def get_my_favorite_tracks(limit: int = 20) -> List[Dict[str, Any]]:
                 "available_formats": _extract_track_formats(t),
             })
         _sync_session_tokens(session)
-        return results
+        return {
+            "tracks": results,
+            "count": len(results),
+        }
     except Exception as e:
         logger.error(f"Error en get_my_favorite_tracks(): {e}", exc_info=True)
-        return []
+        return {"tracks": [], "count": 0, "error": str(e)}
 
 
 @mcp.tool()
@@ -1188,7 +1221,7 @@ def remove_favorite_track(track_id: int) -> Dict[str, Any]:
 
 
 @mcp.tool()
-def get_my_favorite_albums(limit: int = 20) -> List[Dict[str, Any]]:
+def get_my_favorite_albums(limit: int = 20) -> Dict[str, Any]:
     """
     Lista los álbumes guardados como favoritos en la biblioteca del usuario.
 
@@ -1196,7 +1229,7 @@ def get_my_favorite_albums(limit: int = 20) -> List[Dict[str, Any]]:
         limit: Cantidad máxima de álbumes a retornar (por defecto 20).
 
     Retorna:
-        Lista de álbumes con id, title, artist, release_date y num_tracks.
+        Diccionario con 'albums' (lista de álbumes con id, title, artist, release_date y num_tracks) y 'count'.
     """
     try:
         session = get_tidal_session()
@@ -1212,10 +1245,13 @@ def get_my_favorite_albums(limit: int = 20) -> List[Dict[str, Any]]:
                 "num_tracks": getattr(alb, "num_tracks", None),
             })
         _sync_session_tokens(session)
-        return results
+        return {
+            "albums": results,
+            "count": len(results),
+        }
     except Exception as e:
         logger.error(f"Error en get_my_favorite_albums(): {e}", exc_info=True)
-        return []
+        return {"albums": [], "count": 0, "error": str(e)}
 
 
 @mcp.tool()
@@ -1277,7 +1313,7 @@ def remove_favorite_album(album_id: int) -> Dict[str, Any]:
 
 
 @mcp.tool()
-def get_my_favorite_artists(limit: int = 20) -> List[Dict[str, Any]]:
+def get_my_favorite_artists(limit: int = 20) -> Dict[str, Any]:
     """
     Lista los artistas guardados como favoritos en la biblioteca del usuario.
 
@@ -1285,7 +1321,7 @@ def get_my_favorite_artists(limit: int = 20) -> List[Dict[str, Any]]:
         limit: Cantidad máxima de artistas a retornar (por defecto 20).
 
     Retorna:
-        Lista de artistas con id y name.
+        Diccionario con 'artists' (lista de artistas con id y name) y 'count'.
     """
     try:
         session = get_tidal_session()
@@ -1298,10 +1334,13 @@ def get_my_favorite_artists(limit: int = 20) -> List[Dict[str, Any]]:
                 "name": getattr(art, "name", "Desconocido"),
             })
         _sync_session_tokens(session)
-        return results
+        return {
+            "artists": results,
+            "count": len(results),
+        }
     except Exception as e:
         logger.error(f"Error en get_my_favorite_artists(): {e}", exc_info=True)
-        return []
+        return {"artists": [], "count": 0, "error": str(e)}
 
 
 @mcp.tool()
