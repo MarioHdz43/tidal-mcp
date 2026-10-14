@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
+import requests
 import tidalapi
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
@@ -703,6 +704,92 @@ def get_my_mixes() -> Dict[str, Any]:
     except Exception as e:
         logger.error(f"Error en get_my_mixes(): {e}", exc_info=True)
         return {"mixes": [], "count": 0, "error": str(e)}
+
+
+@mcp.tool()
+def get_mix_tracks(mix_id: str, limit: int = 100) -> Dict[str, Any]:
+    """
+    Inspecciona las pistas de un mix algorítmico o personalizado de TIDAL (ej. My Daily Discovery, My Mix, etc.).
+
+    Parámetros:
+        mix_id: ID del mix (obtenido con get_my_mixes).
+        limit: Cantidad máxima de pistas a devolver (por defecto 100).
+
+    Retorna:
+        Diccionario con 'tracks' (lista de canciones con id, title, artist, album, year, release_date, duration y audio_quality), 'count' y 'mix_id'.
+    """
+    result = []
+    clean_id = str(mix_id).split("/")[-1].split("?")[0].strip()
+    try:
+        s = get_session()
+        mix = s.mix(clean_id)
+        raw_items = mix.items() or []
+        items = raw_items[:limit]
+
+        for t in items:
+            try:
+                tid = getattr(t, "id", None)
+                title = getattr(t, "name", getattr(t, "title", "Sin título")) or "Sin título"
+
+                # Artista seguro
+                art_obj = getattr(t, "artist", None)
+                artist_name = getattr(art_obj, "name", "Artista Desconocido") if art_obj else "Artista Desconocido"
+
+                # Álbum seguro
+                alb_obj = getattr(t, "album", None)
+                album_name = getattr(alb_obj, "name", "Álbum Desconocido") if alb_obj else "Álbum Desconocido"
+
+                # Duración segura
+                duration = getattr(t, "duration", None)
+
+                # Año y fecha de lanzamiento
+                year = None
+                release_date_str = None
+
+                # 1. Si t.album tiene year, úsalo
+                if alb_obj:
+                    alb_year = getattr(alb_obj, "year", None)
+                    if alb_year:
+                        year = alb_year
+                    alb_rel = getattr(alb_obj, "release_date", None)
+                    if alb_rel:
+                        release_date_str = _format_date(alb_rel)
+
+                # 2. Si t.release_date existe, extrae .year si es datetime o los primeros 4 dígitos si es string
+                t_rel = getattr(t, "release_date", None) or getattr(t, "tidal_release_date", None) or getattr(t, "stream_start_date", None)
+                if t_rel:
+                    if hasattr(t_rel, "year"):
+                        if not year:
+                            year = t_rel.year
+                    elif isinstance(t_rel, str) and len(t_rel) >= 4 and t_rel[:4].isdigit():
+                        if not year:
+                            year = int(t_rel[:4])
+                    if not release_date_str:
+                        release_date_str = _format_date(t_rel)
+
+                result.append({
+                    "id": int(tid) if str(tid).isdigit() else (str(tid) if tid is not None else None),
+                    "title": str(title),
+                    "artist": str(artist_name),
+                    "album": str(album_name),
+                    "year": year,
+                    "release_date": release_date_str,
+                    "duration": duration,
+                    "audio_quality": _extract_audio_quality(t),
+                })
+            except Exception as e_trk:
+                logger.warning(f"Error procesando track de mix {clean_id}: {e_trk}")
+                continue
+
+        _sync_session_tokens(s)
+        return {
+            "tracks": result,
+            "count": len(result),
+            "mix_id": clean_id,
+        }
+    except Exception as e:
+        logger.error(f"Error en get_mix_tracks('{mix_id}'): {e}", exc_info=True)
+        return {"tracks": result, "count": len(result), "mix_id": clean_id, "error": str(e)}
 
 
 # ==============================================================================
@@ -1398,6 +1485,297 @@ def remove_favorite_artist(artist_id: int) -> Dict[str, Any]:
             "status": "error",
             "artist_id": artist_id,
             "message": f"Error al eliminar artista de favoritos: {e}",
+        }
+
+
+# ==============================================================================
+# HERRAMIENTAS MCP: [ESTADÍSTICAS E HISTORIAL CON LAST.FM]
+# ==============================================================================
+
+LASTFM_API_URL = "http://ws.audioscrobbler.com/2.0/"
+VALID_LASTFM_PERIODS = {"7day", "1month", "3month", "6month", "12month", "overall"}
+
+
+def _get_lastfm_credentials() -> tuple[Optional[str], Optional[str]]:
+    """Obtiene la clave de API y el nombre de usuario de Last.fm desde variables de entorno."""
+    api_key = os.environ.get("LASTFM_API_KEY", "").strip()
+    username = os.environ.get("LASTFM_USERNAME", "").strip()
+    if not api_key or not username:
+        return None, None
+    return api_key, username
+
+
+@mcp.tool()
+def get_listening_history(limit: int = 30) -> Dict[str, Any]:
+    """
+    Consulta el método 'user.getrecenttracks' de Last.fm para obtener las últimas canciones reproducidas por el usuario.
+    Detecta si la primera pista tiene el atributo '@attr': {'nowplaying': 'true'} para indicar que se está reproduciendo en vivo.
+
+    Parámetros:
+        limit: Cantidad máxima de pistas a devolver (por defecto 30).
+
+    Retorna:
+        Diccionario con 'tracks', 'count' y 'now_playing' (la pista que suena en vivo o None).
+    """
+    api_key, username = _get_lastfm_credentials()
+    if not api_key or not username:
+        return {
+            "error": "Faltan variables LASTFM_API_KEY o LASTFM_USERNAME en el servidor",
+            "count": 0,
+            "tracks": [],
+            "now_playing": None,
+        }
+
+    result = []
+    now_playing_track = None
+    try:
+        params = {
+            "method": "user.getrecenttracks",
+            "user": username,
+            "api_key": api_key,
+            "format": "json",
+            "limit": limit,
+        }
+        resp = requests.get(LASTFM_API_URL, params=params, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+
+        recent_tracks = data.get("recenttracks", {}).get("track", [])
+        if isinstance(recent_tracks, dict):
+            recent_tracks = [recent_tracks]
+
+        for t in recent_tracks:
+            try:
+                title = t.get("name", "Sin título") or "Sin título"
+
+                # Artista seguro
+                art_data = t.get("artist")
+                if isinstance(art_data, dict):
+                    artist_name = art_data.get("#text", art_data.get("name", "Artista Desconocido"))
+                elif isinstance(art_data, str):
+                    artist_name = art_data
+                else:
+                    artist_name = "Artista Desconocido"
+
+                # Álbum seguro
+                alb_data = t.get("album")
+                if isinstance(alb_data, dict):
+                    album_name = alb_data.get("#text", alb_data.get("title", "Álbum Desconocido"))
+                elif isinstance(alb_data, str):
+                    album_name = alb_data
+                else:
+                    album_name = "Álbum Desconocido"
+
+                # En reproducción activa
+                attr = t.get("@attr", {}) or {}
+                is_now_playing = str(attr.get("nowplaying", "")).lower() == "true"
+
+                if is_now_playing:
+                    played_at = "reproduciendo ahora"
+                else:
+                    date_info = t.get("date", {}) or {}
+                    played_at = date_info.get("#text", "")
+
+                track_entry = {
+                    "title": str(title),
+                    "artist": str(artist_name),
+                    "album": str(album_name),
+                    "is_now_playing": is_now_playing,
+                    "played_at": str(played_at),
+                }
+                result.append(track_entry)
+
+                if is_now_playing and now_playing_track is None:
+                    now_playing_track = track_entry
+            except Exception as e_trk:
+                logger.warning(f"Error procesando track de Last.fm getrecenttracks: {e_trk}")
+                continue
+
+        return {
+            "tracks": result,
+            "count": len(result),
+            "now_playing": now_playing_track,
+        }
+    except Exception as e:
+        logger.error(f"Error en get_listening_history(): {e}", exc_info=True)
+        return {
+            "error": f"Error al consultar historial de Last.fm: {e}",
+            "count": len(result),
+            "tracks": result,
+            "now_playing": now_playing_track,
+        }
+
+
+@mcp.tool()
+def get_top_tracks_stats(period: str = "7day", limit: int = 30) -> Dict[str, Any]:
+    """
+    Consulta el método 'user.gettoptracks' de Last.fm para obtener las canciones más escuchadas del usuario.
+
+    Parámetros:
+        period: Intervalo de tiempo ("7day", "1month", "3month", "6month", "12month", "overall"). Default "7day".
+        limit: Cantidad máxima de canciones a retornar (por defecto 30).
+
+    Retorna:
+        Diccionario con 'tracks' (cada una con rank, title, artist, playcount), 'count' y 'period'.
+    """
+    api_key, username = _get_lastfm_credentials()
+    valid_period = period if period in VALID_LASTFM_PERIODS else "7day"
+
+    if not api_key or not username:
+        return {
+            "error": "Faltan variables LASTFM_API_KEY o LASTFM_USERNAME en el servidor",
+            "count": 0,
+            "tracks": [],
+            "period": valid_period,
+        }
+
+    result = []
+    try:
+        params = {
+            "method": "user.gettoptracks",
+            "user": username,
+            "api_key": api_key,
+            "format": "json",
+            "period": valid_period,
+            "limit": limit,
+        }
+        resp = requests.get(LASTFM_API_URL, params=params, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+
+        top_tracks = data.get("toptracks", {}).get("track", [])
+        if isinstance(top_tracks, dict):
+            top_tracks = [top_tracks]
+
+        for idx, t in enumerate(top_tracks):
+            try:
+                title = t.get("name", "Sin título") or "Sin título"
+
+                art_data = t.get("artist")
+                if isinstance(art_data, dict):
+                    artist_name = art_data.get("name", art_data.get("#text", "Artista Desconocido"))
+                elif isinstance(art_data, str):
+                    artist_name = art_data
+                else:
+                    artist_name = "Artista Desconocido"
+
+                attr = t.get("@attr", {}) or {}
+                rank_val = attr.get("rank", idx + 1)
+                try:
+                    rank_int = int(rank_val)
+                except (ValueError, TypeError):
+                    rank_int = idx + 1
+
+                playcount_val = t.get("playcount", 0)
+                try:
+                    playcount_int = int(playcount_val)
+                except (ValueError, TypeError):
+                    playcount_int = 0
+
+                result.append({
+                    "rank": rank_int,
+                    "title": str(title),
+                    "artist": str(artist_name),
+                    "playcount": playcount_int,
+                })
+            except Exception as e_trk:
+                logger.warning(f"Error procesando top track de Last.fm: {e_trk}")
+                continue
+
+        return {
+            "tracks": result,
+            "count": len(result),
+            "period": valid_period,
+        }
+    except Exception as e:
+        logger.error(f"Error en get_top_tracks_stats(): {e}", exc_info=True)
+        return {
+            "error": f"Error al consultar top tracks de Last.fm: {e}",
+            "count": len(result),
+            "tracks": result,
+            "period": valid_period,
+        }
+
+
+@mcp.tool()
+def get_top_artists_stats(period: str = "7day", limit: int = 20) -> Dict[str, Any]:
+    """
+    Consulta el método 'user.gettopartists' de Last.fm para obtener los artistas más escuchados del usuario.
+
+    Parámetros:
+        period: Intervalo de tiempo ("7day", "1month", "3month", "6month", "12month", "overall"). Default "7day".
+        limit: Cantidad máxima de artistas a retornar (por defecto 20).
+
+    Retorna:
+        Diccionario con 'artists' (cada uno con rank, name, playcount), 'count' y 'period'.
+    """
+    api_key, username = _get_lastfm_credentials()
+    valid_period = period if period in VALID_LASTFM_PERIODS else "7day"
+
+    if not api_key or not username:
+        return {
+            "error": "Faltan variables LASTFM_API_KEY o LASTFM_USERNAME en el servidor",
+            "count": 0,
+            "artists": [],
+            "period": valid_period,
+        }
+
+    result = []
+    try:
+        params = {
+            "method": "user.gettopartists",
+            "user": username,
+            "api_key": api_key,
+            "format": "json",
+            "period": valid_period,
+            "limit": limit,
+        }
+        resp = requests.get(LASTFM_API_URL, params=params, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+
+        top_artists = data.get("topartists", {}).get("artist", [])
+        if isinstance(top_artists, dict):
+            top_artists = [top_artists]
+
+        for idx, a in enumerate(top_artists):
+            try:
+                name = a.get("name", "Desconocido") or "Desconocido"
+
+                attr = a.get("@attr", {}) or {}
+                rank_val = attr.get("rank", idx + 1)
+                try:
+                    rank_int = int(rank_val)
+                except (ValueError, TypeError):
+                    rank_int = idx + 1
+
+                playcount_val = a.get("playcount", 0)
+                try:
+                    playcount_int = int(playcount_val)
+                except (ValueError, TypeError):
+                    playcount_int = 0
+
+                result.append({
+                    "rank": rank_int,
+                    "name": str(name),
+                    "playcount": playcount_int,
+                })
+            except Exception as e_art:
+                logger.warning(f"Error procesando top artist de Last.fm: {e_art}")
+                continue
+
+        return {
+            "artists": result,
+            "count": len(result),
+            "period": valid_period,
+        }
+    except Exception as e:
+        logger.error(f"Error en get_top_artists_stats(): {e}", exc_info=True)
+        return {
+            "error": f"Error al consultar top artists de Last.fm: {e}",
+            "count": len(result),
+            "artists": result,
+            "period": valid_period,
         }
 
 
