@@ -1086,6 +1086,80 @@ def add_tracks_to_playlist(playlist_id: str, track_ids: List[int]) -> Dict[str, 
 
 
 @mcp.tool()
+def add_tracks_by_queries(playlist_id: str, queries: List[str]) -> Dict[str, Any]:
+    """
+    Busca y añade múltiples canciones por título/artista en un solo lote a una playlist.
+    Ideal para importar listas masivas reduciendo autorizaciones.
+
+    Parámetros:
+        playlist_id: ID (UUID) o URL completa de la playlist destino.
+        queries: Lista de términos de búsqueda (título y/o artista por cada elemento).
+
+    Retorna:
+        Diccionario con 'success', 'playlist_id', 'added_count', 'not_found_count' y 'not_found'.
+    """
+    try:
+        s = get_session()
+        clean_id = _clean_playlist_id(playlist_id)
+        pl = s.playlist(clean_id)
+
+        found_ids = []
+        not_found = []
+
+        for q in queries:
+            query_str = str(q).strip()
+            if not query_str:
+                continue
+            try:
+                res = s.search(query_str, models=[tidalapi.Track], limit=1)
+                tracks = res.get("tracks", []) if isinstance(res, dict) else getattr(res, "tracks", [])
+                if tracks:
+                    found_ids.append(tracks[0].id)
+                else:
+                    not_found.append(query_str)
+            except Exception as e:
+                logger.warning(f"Error buscando '{query_str}': {e}")
+                not_found.append(query_str)
+
+        if found_ids:
+            # Añadir en bloques si es necesario o directo (hasta 100 items por request en API de TIDAL)
+            try:
+                for i in range(0, len(found_ids), 100):
+                    chunk = found_ids[i : i + 100]
+                    pl.add(chunk)
+                _sync_session_tokens(s)
+            except Exception as e:
+                logger.error(f"Error añadiendo IDs a la playlist: {e}")
+                return {
+                    "success": False,
+                    "playlist_id": clean_id,
+                    "error": f"Error al agregar a la playlist: {e}",
+                    "added_count": 0,
+                    "found_count": len(found_ids),
+                    "not_found_count": len(not_found),
+                    "not_found": not_found,
+                }
+
+        return {
+            "success": True,
+            "playlist_id": clean_id,
+            "added_count": len(found_ids),
+            "not_found_count": len(not_found),
+            "not_found": not_found,
+        }
+    except Exception as e:
+        logger.error(f"Error general en add_tracks_by_queries('{playlist_id}'): {e}", exc_info=True)
+        return {
+            "success": False,
+            "playlist_id": _clean_playlist_id(playlist_id) if playlist_id else "",
+            "error": f"Error procesando lote de canciones: {e}",
+            "added_count": 0,
+            "not_found_count": len(queries) if isinstance(queries, list) else 0,
+            "not_found": list(queries) if isinstance(queries, list) else [],
+        }
+
+
+@mcp.tool()
 def remove_tracks_from_playlist(playlist_id: str, track_ids: List[int]) -> Dict[str, Any]:
     """
     Elimina pistas de una playlist propia por ID utilizando pl.remove_by_id().
